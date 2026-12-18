@@ -1,15 +1,33 @@
-# Android 历史源码（实验）
+# 拾页手机版 1.5.0（Android 源码）与 Mac 版 1.11.0
 
-该目录保留拾页 Android 1.2.0：读取/导出 `.vaultpack`、平面分类、离线查找与阅读。它没有 macOS 1.10 的 9 级分类、段落 MCP 与完整库备份能力，不宣称跨端功能一致。
+本目录提供拾页 Android 客户端 1.5.0 的完整无 Gradle 源码（仅依赖 Android SDK 的 `aapt2`、`javac`、`d8`、`zipalign`、`apksigner`）。公开仓库不包含预编译 `.apk` 与个人证书。
 
-需要 Android SDK platform 36、build-tools 36.0.0 和 JDK 11+。可通过 ANDROID_HOME、JAVA_HOME 指定工具位置。
+## 从源码构建（需先填入你的 Mac 局域网证书）
+
+1. 先在 Mac 端打开拾页，进入「设置 → 局域网共享」并开启一次服务，系统会在本机生成自签名证书 `~/Library/Application Support/拾页局域网/server.pem`。
+2. 将你的 `server.pem` 复制到本目录的 `res/raw/shiyue_mac.pem`（替换仓库里的占位文件）；如需设置默认局域网地址，可按需编辑 `res/values/strings.xml` 中的 `mac_address`（默认留空，应用内支持自动查找与手动填写）。
+3. 确认已安装 Android SDK（`build-tools/36.0.0`、`platforms/android-36`）和 JDK 11+，运行：
 
 ```sh
-bash android/build-android.sh --debug
+cd android
+bash build-android.sh --debug
 ```
 
-输出是 `android/build/` 下明确标为 debug 的 APK，每次使用临时开发签名，不能覆盖原正式安装。构建不再内置正式签名口令，现有私有 keystore 不进入公开源码。
+正式签名构建请使用 `--release` 并通过环境变量提供 `SHIYUE_ANDROID_KEYSTORE`、`SHIYUE_ANDROID_ALIAS`、`SHIYUE_ANDROID_STORE_PASS`、`SHIYUE_ANDROID_KEY_PASS`，切勿将密钥库或口令提交到仓库。
 
-正式签名必须显式指定 `--release`，并在环境中提供 SHIYUE_ANDROID_KEYSTORE、SHIYUE_ANDROID_ALIAS、SHIYUE_ANDROID_STORE_PASS、SHIYUE_ANDROID_KEY_PASS。密钥由维护者另行保管，不能提交仓库或写进命令行明文参数。
+## 日常使用
 
-`python3 tools/android_smoke.py` 用自制资料验证桌面 JVM 上的资料包往返与损坏检测。`android/test/build-audit.sh` 仅制作隔离 Android 验收程序，运行前须另有模拟器/设备。本轮未完成 Android 真机操作，因此不发布新的正式 Android APK。
+Mac 上打开拾页资料库，在「设置 → 局域网共享」开启服务。电脑保持唤醒，移动设备与电脑连到同一局域网。退出 Mac 拾页会停止共享。
+
+1. **连接电脑**：设备点「电脑资料」，已配对设备会尝试恢复连接。如果地址改变，点「连接设置 → 自动查找」，确认地址后点「保存连接」。新设备用 Mac 窗口中的六位一次性码配对。
+2. **按设备设置可读内容**：在 Mac 的「管理对象」选择一台设备，可以沿用默认范围，也可独立设置分类、文件和类型。分类包含子类，单独排除优先，已加锁资料自动隐藏。
+3. **按需阅读**：打开 PDF 或视频后可翻页或拖动播放位置，仅传输所需的数据块；也可以点「完整打开」。
+4. **同步阅读**：移动端阅读器点「阅读记录」，电脑在详情或阅读界面点「跨端阅读」。阅读进度、书签、批注与收藏随对应资料同步；断网编辑在本机排队，重新联网后同步，冲突时可选择保留版本。
+5. **离线资料**：在「电脑资料 → 离线资料」选择自动缓存的分类；断网后从「阅读已下载资料」打开。收窄范围后，设备下次成功同步时清理不再可读的缓存。
+6. **传回电脑**：在 Mac 上为指定设备勾选「允许从这台设备上传到电脑」并保存。设备端可选择文件或从本机库多选上传，单次至多 4 GiB，传入文件按托管方式保管。新设备默认关闭上传。
+
+## 网络与边界
+
+- 电脑地址通过本地网络服务发现和局域网广播查找，客户端核对固定 Mac 证书。
+- HTTPS 端口 `39280` 承载资料与阅读状态，`39281` 仅在内置配套 APK 存在时提供下载，UDP `39282` 用于局域网发现；配对码 10 分钟有效，支持单设备或全部撤销。
+- 资料名称来自电脑索引；原件移走或内容变化时需在 Mac 重新定位或更新索引。

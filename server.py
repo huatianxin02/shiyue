@@ -1,18 +1,30 @@
 #!/usr/bin/env python3
 from __future__ import annotations
-import argparse, fcntl, json, re, mimetypes, os, secrets, shutil, signal, subprocess, sys, threading, urllib.parse
+import sys
+# A local client may use its own interpreter to start the service in a signed app.
+sys.dont_write_bytecode = True
+import argparse, fcntl, json, re, mimetypes, os, secrets, shutil, signal, subprocess, threading, urllib.parse
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from http.cookies import SimpleCookie
 from pathlib import Path
-from vault import Vault, atomic_write, TEXT_EXT, IMAGE_EXT, VIDEO_EXT
+from vault import Vault, VERSION, atomic_write, TEXT_EXT, IMAGE_EXT, VIDEO_EXT
 from safe_content import html_preview
 from knowledge_mcp import Knowledge
+from original_lock import serialized
 from knowledge_filters import http_filters
+import paper_reader
+import reading_desk
+import local_summary
 import agent_catalog
 import agent_ingest
+import lan_share
+import lan_reading
+import semantic_search
 from disk_discovery import DiscoveryService
 
 BASE=Path(__file__).resolve().parent
+BUNDLED_PYTHON = BASE.parent/'python/bin/python3'
+CLIENT_PYTHON = str(BUNDLED_PYTHON) if Path(sys.executable).resolve().parent == BUNDLED_PYTHON.parent else sys.executable
 
 class Server(ThreadingHTTPServer):
     daemon_threads=True
@@ -21,8 +33,16 @@ class Server(ThreadingHTTPServer):
         self.media_token=secrets.token_urlsafe(32)
         self.origin=f'http://127.0.0.1:{self.server_port}'
         self.discovery=DiscoveryService(vault)
+        self.summaries=local_summary.Summaries(vault)
+        self.lan=lan_share.Controller(vault.root)
+        self.lan.library.vault=vault
+        self.vector_scorer=semantic_search.VectorScorer(vault.dbpath,daemon=True)
 
     def server_close(self):
+        if hasattr(self, 'vector_scorer'):
+            self.vector_scorer.close()
+        if hasattr(self, 'lan'):
+            self.lan.close()
         self.discovery.close()
         super().server_close()
 
@@ -63,10 +83,23 @@ class Handler(BaseHTTPRequestHandler):
             raise PermissionError('会话无效，请重新打开应用')
     def media_cookie(self):
         return {'Set-Cookie':f'shiyue_media={self.server.media_token}; HttpOnly; SameSite=Strict; Path=/api/files/'}
+    def styled_page(self, filename):
+        settings = paper_reader.appearance(self.server.vault)
+        attrs = f'data-paper-theme="{settings["theme"]}" data-paper-size="{settings["size"]}"'
+        html = (BASE/'web'/filename).read_text().replace('<html lang="zh-CN">', f'<html lang="zh-CN" {attrs}>', 1)
+        return html.replace('__VAULT_TOKEN__', self.server.token)
+
+    @serialized
     def do_GET(self):
         try:
             url=urllib.parse.urlsplit(self.path); path=url.path; self.guard(path.startswith('/api/'))
             v=self.server.vault; q={k:values[0] for k,values in urllib.parse.parse_qs(url.query).items()}
+            if path=='/api/lan/reading':
+                return self.send(lan_reading.state(v,q.get('id'),q.get('sha')))
+            if path in ('/api/lan/config','/api/lan/status'):
+                return self.send(self.server.lan.status(catalog=path.endswith('/config')))
+            if path=='/api/lan/qr':
+                return self.send(self.server.lan.qr())
             if path.startswith('/api/agent/'):
                 if path.endswith('/download'): return self.send(agent_catalog.call(path[11:],q=q,binary=True),mime='application/octet-stream',extra={'Content-Disposition':'attachment'})
                 return self.send(agent_catalog.call(path[11:],q=q))
@@ -76,7 +109,7 @@ class Handler(BaseHTTPRequestHandler):
             if path=='/api/discovery/locations':return self.send(self.server.discovery.locations())
             if path=='/api/discovery/scan':return self.send(self.server.discovery.status(q.get('id',''),q=q.get('q',''),kind=q.get('kind',''),offset=int(q.get('offset',0)),limit=int(q.get('limit',100))))
             if path=='/api/ingest/schema':return self.send(agent_ingest.schema())
-            if path=='/api/ingest/config':return self.send({'command':sys.executable,'script':str(BASE/'agent_ingest.py'),'data':str(v.root)})
+            if path=='/api/ingest/config':return self.send({'command':CLIENT_PYTHON,'script':str(BASE/'agent_ingest.py'),'data':str(v.root)})
             if path.startswith('/api/ingest/jobs/'):return self.send(agent_ingest.receipt(v,path[len('/api/ingest/jobs/'):]))
             if path.startswith('/api/jobs/'): return self.send(v.job_receipt(path[10:]))
             if path=='/api/knowledge/recent': return self.send(Knowledge(v.root,q.get('profile','default')).recent())
@@ -86,37 +119,50 @@ class Handler(BaseHTTPRequestHandler):
             if path=='/api/citation': return self.send(Knowledge(v.root,None).passage(q.get('id',''),q.get('passage',''),1))
             if path=='/api/knowledge/passage': return self.send(Knowledge(v.root,q.get('profile','default')).passage(q.get('id',''),q.get('passage',''),int(q.get('context','1'))))
             if path=='/api/knowledge/info': return self.send(Knowledge(v.root,q.get('profile','default')).info())
-            if path=='/api/knowledge/search': return self.send(Knowledge(v.root,q.get('profile','default')).search(q.get('q',''),int(q.get('limit','8')),**http_filters(q)))
+            if path=='/api/knowledge/semantic/status': return self.send(v.semantic_status(check_service=q.get('probe','1')!='0'))
+            if path=='/api/knowledge/search': return self.send(Knowledge(v.root,q.get('profile','default'),scorer=getattr(self.server,'vector_scorer',None)).search(q.get('q',''),int(q.get('limit','8')),**http_filters(q)))
             if path=='/api/knowledge/read': return self.send(Knowledge(v.root,q.get('profile','default')).read(q.get('id',''),int(q.get('start','0')),int(q.get('limit','6')),q.get('expected_sha'),q.get('expected_extract')))
-            if path=='/api/knowledge/config': return self.send({'mcpServers':{'shiyue':{'command':sys.executable,'args':['-B',str(BASE/'knowledge_mcp.py'),'--profile',q.get('profile','default'),'--data',str(v.root)]}}})
+            if path=='/api/knowledge/config': return self.send({'mcpServers':{'shiyue':{'command':CLIENT_PYTHON,'args':['-B',str(BASE/'knowledge_mcp.py'),'--profile',q.get('profile','default'),'--data',str(v.root)]}}})
             if path=='/api/collections': return self.send({'collections':v.collections(),'max_depth':9})
             if path=='/api/status': return self.send(v.status())
+            if path=='/api/integration/status':
+                with v.db() as c:
+                    queue = dict(c.execute("SELECT state,count(*) FROM jobs WHERE state IN ('queued','running') GROUP BY state"))
+                return self.send({'version':VERSION,'data_path':str(v.root),'paused':v.paused(),
+                                  'queued':queue.get('queued',0),'running':queue.get('running',0)})
             if path=='/api/health': return self.send({**v.health(),'knowledge':v.knowledge_health()})
             if path=='/api/trash': return self.send(v.trash_list())
             if path=='/api/repository/list': return self.send(v.repository_list(q.get('path','')))
             if path=='/api/backups': return self.send(v.backup_list())
             if path=='/api/searches': return self.send(v.saved_searches())
+            if path=='/api/reader/books':return self.send(reading_desk.shelf(v))
+            if path=='/api/reader/cover':return self.send(reading_desk.cover(v,q.get('id','')))
+            if path=='/api/reader/desk':return self.send(reading_desk.desk(v,q.get('id',''),q.get('sha','')))
+            if path=='/api/reader/models':return self.send({'models':local_summary.models()})
+            if path=='/api/knowledge/reading-notes':return self.send(Knowledge(v.root,q.get('profile','default')).reading_notes(q.get('query',''),q.get('file_id'),int(q.get('limit','8'))))
+            if path=='/api/reader/mark':return self.send(paper_reader.bookmark(v,q.get('key','')))
             if path=='/api/files': return self.send(v.list_files(q.get('q',''),q.get('kind',''),q.get('source',''),q.get('starred')=='1',int(q.get('offset',0)),sort=q.get('sort','added'),camera=q.get('camera',''),month=q.get('month',''),collection=q.get('collection',''),tag=q.get('tag',''),after=q.get('after',''),before=q.get('before',''),include_children=q.get('include_children','1')!='0'))
             if path.startswith('/api/files/'):
                 rest=path[len('/api/files/'):].split('/'); fid=rest[0]
+                if len(rest)>1: v.check_unlocked(fid)
+                if rest[1:]==['paper']:return self.send(paper_reader.indexed(v, fid))
                 if len(rest)>1 and rest[1]=='reader': return self.send({**v.document_probe(fid),**v.reading_position(fid)})
                 if len(rest)>1 and rest[1]=='page':
                     p=v.document_probe(fid,'page',int(q.get('page',1)))
-                    return self.send(p.read_bytes(),mime='image/jpeg',extra={'Cache-Control':'private, max-age=86400'})
+                    return self.send(p.read_bytes(),mime='image/jpeg',extra={'Cache-Control':'no-store'})
                 if len(rest)==1: return self.send(v.detail(fid))
                 if rest[1] in ('content','thumbnail'):
                     p=v.thumbnail(fid)
                     mime='image/svg+xml' if p.suffix=='.svg' else 'image/jpeg'
-                    # Derivatives are named after the content hash, so a given URL can never
-                    # change. Without this a photo grid re-downloads every tile while scrolling.
-                    return self.send(p.read_bytes(),mime=mime,extra={'Cache-Control':'private, max-age=31536000, immutable','Content-Security-Policy':"default-src 'none'; sandbox; frame-ancestors 'self'"})
+                    # An original can be locked after the same URL has been viewed.
+                    return self.send(p.read_bytes(),mime=mime,extra={'Cache-Control':'no-store','Content-Security-Policy':"default-src 'none'; sandbox; frame-ancestors 'self'"})
                 if rest[1]=='document':
                     f=v.file_row(fid);p=v._resolve(f)
                     if not p:raise ValueError('原件离线，仍可查看已提取的文字')
                     if Path(f['name']).suffix.lower() not in ('.html','.htm'):raise ValueError('该文件不是网页存档')
                     with p.open('rb') as source:data=source.read(8_000_001)
                     if len(data)>8_000_000:raise ValueError('网页大于 8 MB，请查看原文片段或定位文件')
-                    return self.send(html_preview(data,f['name']),mime='text/html; charset=utf-8',extra={'Content-Security-Policy':"default-src 'none'; style-src 'unsafe-inline'; img-src 'none'; sandbox; frame-ancestors 'self'; base-uri 'none'; form-action 'none'"})
+                    return self.send(html_preview(data,f['name'],stylesheet=(BASE/'web/paper.css').read_text(),**paper_reader.appearance(v)),mime='text/html; charset=utf-8',extra={'Content-Security-Policy':"default-src 'none'; style-src 'unsafe-inline'; img-src 'none'; sandbox; frame-ancestors 'self'; base-uri 'none'; form-action 'none'"})
                 if rest[1]=='stream':
                     f=v.file_row(fid);p=v._resolve(f)
                     if f['kind']!='video' or Path(f['name']).suffix.lower() not in ('.mp4','.mov','.m4v','.webm'):raise ValueError('此视频容器请用外部播放器打开')
@@ -124,11 +170,11 @@ class Handler(BaseHTTPRequestHandler):
                     return self.stream(p,f['mime'])
             if path=='/integration.html':
                 policy = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self'; frame-src 'self' blob:; media-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'"
-                return self.send((BASE/'web/integration.html').read_text().replace('__VAULT_TOKEN__',self.server.token),mime='text/html; charset=utf-8',extra={'Content-Security-Policy':policy,**self.media_cookie()})
+                return self.send(self.styled_page('integration.html'),mime='text/html; charset=utf-8',extra={'Content-Security-Policy':policy,**self.media_cookie()})
             if path in ('/','/index.html'):
-                html=(BASE/'web/index.html').read_text().replace('__VAULT_TOKEN__',self.server.token)
+                html=self.styled_page('index.html')
                 return self.send(html,mime='text/html; charset=utf-8',extra=self.media_cookie())
-            if path in ('/organization.js','/app.js','/features.js','/discovery.js','/style.css','/integration.js','/integration.css','/artifact-preview.js','/joint-backup.js'):
+            if path in ('/lan-reading.js','/lan-reading.css','/lan.js','/lan.css','/study.js','/study.css','/paper.css','/appearance.js','/reader.js','/organization.js','/app.js','/features.js','/discovery.js','/style.css','/integration.js','/integration.css','/artifact-preview.js','/joint-backup.js'):
                 p=BASE/'web'/path[1:]; return self.send(p.read_bytes(),mime='text/javascript; charset=utf-8' if p.suffix=='.js' else 'text/css; charset=utf-8')
             self.send({'error':'页面不存在'},404)
         except PermissionError as e: self.send({'error':str(e)},403)
@@ -163,10 +209,17 @@ class Handler(BaseHTTPRequestHandler):
                 block=source.read(min(256*1024,remaining))
                 if not block:break
                 self.wfile.write(block);remaining-=len(block)
+    @serialized
     def do_POST(self):
         try:
             self.guard(True)
             if self.headers.get('Transfer-Encoding') or len(self.headers.get_all('Content-Length',[]))>1:raise ValueError('不支持该请求长度格式')
+            url = urllib.parse.urlsplit(self.path)
+            if url.path == '/api/reader/file':
+                if self.headers.get_content_type() != 'application/octet-stream' or 'Content-Length' not in self.headers:
+                    raise ValueError('需要指定文件类型和长度')
+                ext = urllib.parse.parse_qs(url.query).get('format',[''])[0]
+                return self.send(paper_reader.uploaded(self.rfile, int(self.headers['Content-Length']), ext))
             if not self.headers.get('Content-Type','').startswith('application/json'): raise ValueError('请求格式必须为 JSON')
             length=int(self.headers.get('Content-Length',0))
             if length<0 or length>2_000_000: raise ValueError('请求过大')
@@ -174,8 +227,22 @@ class Handler(BaseHTTPRequestHandler):
             if len(raw)!=length:raise ValueError('请求内容不完整')
             p=json.loads(raw or '{}'); path=urllib.parse.urlsplit(self.path).path; v=self.server.vault
             if not isinstance(p,dict):raise ValueError('请求必须为 JSON 对象')
+            if path=='/api/lan/reading':
+                if not isinstance(p.get('change'),dict):
+                    raise ValueError('缺少阅读修改内容。')
+                try:
+                    return self.send(lan_reading.state(v,p.get('id'),p.get('sha'),p['change']))
+                except lan_reading.ReadingConflict as exc:
+                    return self.send({'error':str(exc)},409)
+            if path=='/api/lan/control':
+                return self.send(self.server.lan.control(p))
             if path.startswith('/api/agent/'):
                 return self.send(agent_catalog.call(path[11:],data=p))
+            if path=='/api/reader/note':return self.send(reading_desk.save(v,p))
+            if path=='/api/reader/summary':return self.send(self.server.summaries.run(p))
+            if path=='/api/reader/stop':return self.send(self.server.summaries.cancel(p.get('token')))
+            if path=='/api/reader/appearance':return self.send(paper_reader.appearance(v,p))
+            if path=='/api/reader/mark':return self.send(paper_reader.bookmark(v,p.get('key',''),p['mark']))
             if path=='/api/discovery/start':result=self.server.discovery.start(p.get('paths',[]))
             elif path=='/api/discovery/cancel':result=self.server.discovery.cancel(p.get('id',''))
             elif path=='/api/discovery/import':result=self.server.discovery.submit(p.get('id',''),p.get('ids',[]),p.get('mode','in-place'),p.get('request_id'),p.get('plan_id'))
@@ -186,13 +253,21 @@ class Handler(BaseHTTPRequestHandler):
             elif path=='/api/files/preference':result=v.set_preference(**p)
             elif path=='/api/ingest/files':result=agent_ingest.submit(v,p)
             elif path=='/api/integration/scope': result=agent_catalog.ensure_scope(v)
+            elif path=='/api/integration/share-import':
+                result=agent_catalog.share_import(v,p.get('job_id'),p.get('receipt_updated_at'),p.get('expected_sha'))
             elif path=='/api/import': result=v.submit_import(p.get('paths',[]),p.get('mode','managed'),p.get('request_id'))
-            elif path=='/api/pause': v.set_pause(bool(p.get('paused'))); result={'ok':True}
+            elif path=='/api/pause':
+                if 'paused' in p: v.set_pause(bool(p.get('paused')))
+                if 'bg_paused' in p: v.set_bg_pause(bool(p.get('bg_paused')))
+                result={'ok':True}
             elif path=='/api/refresh': result=v.queue('refresh',{'force':True})
             elif path=='/api/verify': result=v.queue('verify',{})
             elif path=='/api/export': result=v.queue('export',{'ids':p.get('ids',[])})
             elif path=='/api/mount': result=v.queue('mount',{'path':p['path']})
             elif path=='/api/knowledge/rebuild': result=v.queue('rebuild_knowledge',{})
+            elif path=='/api/knowledge/semantic/config': result=v.save_semantic_config(p)
+            elif path=='/api/knowledge/semantic/build': result=v.queue_semantic_build(incremental=p.get('incremental',True),rebuild=p.get('rebuild',False))
+            elif path=='/api/maintenance/compact': result=v.queue('compact_db',{})
             elif path=='/api/knowledge/profile': result=v.save_knowledge_profile(**p)
             elif path=='/api/note': result=v.note(p['id'],p['body'],p.get('expected_updated_at'))
             elif path=='/api/source/watch': result=v.set_watch(p['source_id'],p['enabled'])
@@ -210,15 +285,18 @@ class Handler(BaseHTTPRequestHandler):
             elif path=='/api/retry': v.retry(p['job_id']); result={'ok':True}
             elif path=='/api/trash/restore': result=v.restore_trash(p['id'])
             elif path=='/api/trash/purge': result=v.purge_trash(p['id'])
-            elif path=='/api/repository/plan': result=v.repository_plan(p['path'],p.get('include_external',False))
+            elif path=='/api/repository/plan': result=v.repository_plan(p['path'],p.get('include_external',False),p.get('allow_offline_external',False))
             elif path=='/api/repository/backup':
-                v.repository_plan(p['path'],p.get('include_external',False))
-                result=v.queue('repository_backup',{'path':p['path'],'include_external':p.get('include_external',False)})
+                v.repository_plan(p['path'],p.get('include_external',False),p.get('allow_offline_external',False))
+                result=v.queue('repository_backup',{'path':p['path'],'include_external':p.get('include_external',False),'allow_offline_external':p.get('allow_offline_external',False)})
             elif path=='/api/backup': result=v.queue('backup',{})
             elif path=='/api/backup/restore': result=v.restore_backup(p['path'])
             elif path=='/api/backup/settings':
                 with v.db() as c:c.execute("INSERT OR REPLACE INTO settings VALUES('auto_backup',?)",('1' if p.get('enabled') else '0',))
                 result={'ok':True}
+            elif path=='/api/file/keep-original':
+                if p.get('confirmed') is not True:raise ValueError('请确认保存此版本的托管副本')
+                result=v.keep_original(p['id'],p['sha'])
             elif path=='/api/source/relocate': result=v.relocate_source(p['source_id'],p['path'],bool(p.get('apply')))
             elif path=='/api/search/save': result=v.save_search(p['name'],p['filters'])
             elif path=='/api/search/delete':

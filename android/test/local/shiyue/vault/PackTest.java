@@ -72,6 +72,39 @@ public final class PackTest {
         }
         check("损坏包被拒绝", rejected, reason);
 
+        Pack.Record layered = second.all().get(0);
+        List<String> pathA = java.util.Arrays.asList("甲", "同名");
+        List<String> pathB = java.util.Arrays.asList("乙", "子层", "同名");
+        layered.addPath("同名", pathA);
+        layered.addPath("同名", pathB);
+        File layeredPack = new File(work, "layered.vaultpack");
+        Pack.exportPack(layeredPack, second, quiet());
+        DirStore layeredStore = new DirStore(new File(work, "layered"));
+        Pack.importPack(layeredPack, layeredStore, quiet());
+        Pack.Record layeredAgain = layeredStore.records.get(layered.id);
+        check("同名叶分类的不同完整路径", layeredAgain.pathsFor("同名").size() == 2
+                && layeredAgain.pathsFor("同名").contains(pathA) && layeredAgain.pathsFor("同名").contains(pathB), "");
+
+        Pack.Record manyShelves = second.all().get(0);
+        manyShelves.shelves.clear();
+        StringBuilder shelfName = new StringBuilder();
+        for (int i = 0; i < 40; i++) shelfName.appendCodePoint(0x1F4DA);
+        manyShelves.shelves.add(shelfName.toString());
+        for (int i = 1; i < 500; i++) manyShelves.shelves.add("分类 " + i);
+        File boundary = new File(work, "collections.vaultpack");
+        Pack.exportPack(boundary, second, quiet());
+        DirStore restored = new DirStore(new File(work, "collections"));
+        Pack.importPack(boundary, restored, quiet());
+        check("500 个分类及 40 个 Unicode 字符的分类名往返", 
+                restored.records.get(manyShelves.id).shelves.equals(manyShelves.shelves), "");
+        manyShelves.shelves.add("第 501 个分类");
+        try {
+            Pack.exportPack(boundary, second, quiet());
+            check("导出拒绝超限分类", false, "501");
+        } catch (java.io.IOException expected) {
+            check("导出提示超限分类", expected.getMessage().contains("500"), expected.getMessage());
+        }
+
         System.out.println(failures == 0 ? "ALL PASS" : failures + " FAILURES");
         if (failures > 0) System.exit(1);
     }

@@ -1,0 +1,8 @@
+#lan-reading-dialog{width:min(560px,calc(100vw - 26px));max-height:calc(100vh - 32px);padding:0;overflow:auto}
+#lan-reading-dialog .dialog-heading{padding:14px 20px;border-bottom:1px solid var(--line)}
+.lr-body{padding:14px 20px 20px}.lr-body h3{margin:15px 0 6px}
+.lr-row,.lr-item{display:flex;align-items:center;gap:7px;flex-wrap:wrap}
+#lr-progress{width:5.5em}#lr-label{flex:1;min-width:110px}#lr-text{box-sizing:border-box;width:100%;margin-bottom:5px}
+.lr-list{color:var(--muted);font-size:13px;margin-bottom:7px;max-height:170px;overflow:auto}
+.lr-item{padding:5px 0;border-bottom:1px solid var(--line)}.lr-item span{flex:1;overflow-wrap:anywhere;white-space:pre-wrap;min-width:60px}
+#lr-status:empty{display:none}#lr-status{color:var(--muted)}#lr-file{overflow-wrap:anywhere}

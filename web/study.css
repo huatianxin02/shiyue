@@ -1,0 +1,76 @@
+/* Same paper, ink and type scale as the reader. */
+#bookshelf { border-top:2px solid var(--accent);padding:20px 0 32px }
+.shelf-tools {display:flex;gap:16px;align-items:center;justify-content:space-between;margin:0 0 24px}
+#bookshelf .search-box {flex:1;max-width:460px;border:1px solid var(--line);background:var(--paper);min-width:0;margin:0}
+#shelf-search {font:14px var(--sans);flex:1;min-width:0;background:none;color:var(--ink);border:0;outline:none}
+#shelf-order,#notebook select {appearance:auto;min-height:36px;border:1px solid var(--line);border-radius:5px;color:var(--ink);background:var(--paper);padding:6px 10px}
+#shelf-grid {display:grid;grid-template-columns:repeat(auto-fill,minmax(160px,1fr));gap:32px 26px}
+.shelf-book {min-width:0;max-width:235px;align-self:start}
+.shelf-read {display:block;width:100%;text-align:left;padding:0}
+.shelf-cover {position:relative;display:grid;place-items:center;isolation:isolate;aspect-ratio: .71;width:100%;border-radius:2px 5px 5px 2px;overflow:hidden;background:#6d382e;color:#f9efd3;box-shadow:0 8px 13px var(--shadow),0 1px 2px #0002}
+.shelf-book:nth-child(3n+2) .shelf-cover {background:#425749}
+.shelf-book:nth-child(3n) .shelf-cover {background:#43516a}
+.shelf-cover::after {content:"";position:absolute;inset:0;box-shadow:inset 1px 0 #fff5,inset 7px 0 6px #0002,inset 9px 0 1px #fff2;pointer-events:none}
+.shelf-cover img {position:absolute;width:100%;height:100%;object-fit:fill;inset:0}
+.cloth-title {writing-mode:vertical-rl;font:600 23px/1.5 var(--serif);letter-spacing:.1em;height:76%;padding:10px 4px;overflow:hidden;border:1px solid #ecd9ab80;max-width:80%}
+.shelf-read strong,.shelf-author {display:block;overflow:hidden;white-space:nowrap;text-overflow:ellipsis;color:var(--ink)}
+.shelf-read strong {font:650 17px/1.6 var(--serif);margin-top:16px}
+.shelf-author,#shelf-status,.shelf-book small,.shelf-progress {font-size:12px;color:var(--muted)}
+.shelf-author {min-height:18px}
+.shelf-progress,.shelf-links {display:flex;align-items:center;gap:12px;justify-content:space-between;margin-top:10px}
+.shelf-progress progress {accent-color:var(--accent);height:4px;min-width:0;flex:1;border:0}
+.shelf-links button,.shelf-notes {font:13px var(--sans);color:var(--accent);padding:5px 0}
+.shelf-detail {color:var(--muted)!important}
+.shelf-notes,.shelf-book small {display:block;margin-top:7px}
+.shelf-links button:hover,.shelf-notes:hover {text-decoration:underline;text-underline-offset:4px}
+#shelf-grid.one-volume {grid-template-columns:minmax(150px,230px) minmax(0,1fr);gap:clamp(24px,5vw,72px);align-items:center;padding:clamp(22px,4vw,58px);background:var(--paper);border:1px solid var(--line);border-radius:6px;box-shadow:0 4px 18px var(--shadow)}
+.one-volume .shelf-book :is(.shelf-links,.shelf-read strong,.shelf-author,.shelf-progress) {display:none}
+.shelf-intro {max-width:540px;color:var(--muted)}
+.shelf-intro h2 {font:700 clamp(24px,3vw,38px)/1.45 var(--serif);margin:12px 0;color:var(--ink);overflow-wrap:anywhere}
+.shelf-intro .shelf-kicker {color:var(--accent);font:600 13px var(--serif);letter-spacing:.16em}
+.shelf-intro .shelf-where {border-top:1px solid var(--line);margin-top:24px;padding:22px 0 6px}
+.shelf-intro div {display:flex;gap:10px;flex-wrap:wrap}
+#study-actions:not([hidden]),#epub-hits {display:flex;align-items:center;gap:6px}
+#study-actions button,#epub-hits button {color:var(--accent);font-size:13px;white-space:nowrap;padding:6px 8px;border-radius:4px}
+#study-actions button:hover,#epub-hits button:hover {background:var(--mint)}
+#study-actions button+button {border-left:1px solid var(--line)}
+#epub-hits span {flex:1}
+#epub-hits button {font-size:17px;padding:3px 8px}
+#paper-body {user-select:text;-webkit-user-select:text}
+#paper-body .ink-line {text-decoration:underline;text-decoration-thickness:1.6px;text-underline-offset:4px;text-decoration-color:var(--star);cursor:pointer;background:color-mix(in srgb,var(--highlight) 46%,transparent)}
+#pick-quote {position:absolute;z-index:8;bottom:26px;left:50%;transform:translateX(-50%);border:1px solid var(--line);border-radius:6px;box-shadow:0 6px 26px var(--shadow);background:var(--ink);white-space:nowrap}
+#pick-quote button {padding:10px 20px;color:var(--paper)}
+#pick-quote button+button {border-left:1px solid var(--muted)}
+#notebook {position:absolute;right:0;top:56px;bottom:0;overflow:auto;overscroll-behavior:contain;z-index:5;background:var(--paper);width:min(376px,94vw);border-left:1px solid var(--line);box-shadow:-10px 0 34px var(--shadow);font:14px/1.7 var(--sans);color:var(--ink)}
+#notebook .study-head {position:sticky;top:0;background:var(--paper);border-bottom:1px solid var(--line);z-index:1;display:flex;align-items:center;justify-content:space-between;padding:12px 22px}
+.study-head h2 {font:650 21px var(--serif);margin:0}
+#study-close {font-size:22px;color:var(--muted)}
+#study-content {padding:0 22px 42px;overflow-wrap:anywhere}
+#study-content h3 {font:600 16px/1.65 var(--serif);margin:16px 0 6px}
+#notebook input[type=search],#notebook textarea,#notebook select {font:14px/1.6 var(--sans);resize:vertical;color:var(--ink);background:var(--bg);border:1px solid var(--line);border-radius:4px;width:100%;padding:9px 12px;margin:14px 0;display:block}
+#study-model {margin-bottom:16px}
+#notebook .study-entry {margin:12px 0 18px;padding:1px 0 12px;border-bottom:1px solid var(--line)}
+#notebook .ink-quote {display:block;text-align:left;color:var(--muted);padding:9px 12px;margin:9px 0 14px;max-height:220px;overflow:auto;width:100%;font:14px/1.8 var(--serif);background:var(--bg);border-left:2px solid var(--accent);white-space:pre-wrap;overflow-wrap:anywhere}
+#notebook button.ink-quote:hover {color:var(--accent)}
+#notebook button.ink-quote::after {content:"　回到原文 ↗";font:12px var(--sans);color:var(--accent)}
+#notebook .study-comment {white-space:pre-wrap}
+#notebook small {color:var(--muted)}
+#notebook .share-check {display:flex;align-items:flex-start;gap:7px;font-size:12px;color:var(--muted)}
+#notebook .study-buttons {margin-top:16px;display:flex;align-items:center;gap:12px;flex-wrap:wrap}
+#study-message.bad {color:var(--danger);padding:8px;background:var(--danger-soft)}
+#study-message:empty {margin:0}
+#notebook progress {width:100%;accent-color:var(--accent)}
+#paper-reader>.inline-feedback {position:absolute;bottom:18px;left:18px;max-width:70%;box-shadow:0 2px 10px var(--shadow);z-index:10}
+@media(min-width:800px){
+  .with-notes #paper-scroll {margin-right:356px}
+  #notebook {width:356px}
+}
+@media(min-width:800px) and (max-width:1340px){
+  .with-notes #paper-outline {display:none}
+  .with-notes.is-epub .paper-layout {display:block;max-width:810px;padding:20px}
+  .with-notes .paper-leaf {padding:24px 28px}
+}
+@media(max-width:1050px){#study-actions button {padding:5px 4px}.paper-bar {gap:6px 10px;padding:8px 14px}.paper-bar-title{flex-basis:110px}}
+@media(max-width:860px){#notebook{top:82px}.paper-bar-title{flex-basis:100%}}
+@media(max-width:640px){#shelf-grid.one-volume{grid-template-columns:1fr}.one-volume .shelf-book{max-width:154px;margin:auto;width:100%}.shelf-intro p{margin:8px 0}.shelf-tools{gap:6px}.shelf-intro .shelf-where{margin-top:10px;padding-top:10px}}
+

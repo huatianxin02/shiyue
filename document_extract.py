@@ -14,7 +14,7 @@ VIDEO_EXT = {'.mp4','.mov','.m4v','.avi','.mkv','.webm'}
 MAX_TEXT = 2_000_000
 
 EXTRACTION_TIMEOUT = 35
-COMPLEX_EXT = {'.pdf','.docx','.pptx','.xlsx','.html','.htm','.svg'}
+COMPLEX_EXT = {'.epub','.pdf','.docx','.pptx','.xlsx','.html','.htm','.svg'}
 
 def kind_for(path):
     ext=Path(path).suffix.lower()
@@ -84,10 +84,10 @@ def _extract_inline(path, filename):
     return chunks, warning
 
 
-def extract(path, filename, cancel=None):
+def extract(path, filename, cancel=None, *, reading=False):
     if Path(filename).suffix.lower() not in COMPLEX_EXT:
         return _extract_inline(path, filename)
-    request=json.dumps({'path':str(Path(path).resolve()),'filename':filename}).encode()
+    request=json.dumps({'path':str(Path(path).resolve()),'filename':filename,'reading':reading}).encode()
     process=subprocess.Popen([sys.executable,'-I','-B',str(Path(__file__).resolve()),'--worker'],
         stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL)
     deadline=time.monotonic()+EXTRACTION_TIMEOUT
@@ -104,7 +104,8 @@ def extract(path, filename, cancel=None):
                 break
             except subprocess.TimeoutExpired:
                 first=False
-        if process.returncode or len(output)>16_000_000:
+        limit = 30_000_000 if reading and Path(filename).suffix.lower() == '.epub' else 16_000_000
+        if process.returncode or len(output)>limit:
             return [], '文档解析达到资源限制或异常退出；原件已保留'
         chunks,warning=json.loads(output)
         return chunks,warning
@@ -127,7 +128,17 @@ def _worker():
     except (ImportError,OSError,ValueError):
         pass
     request=json.loads(sys.stdin.buffer.read(16384))
-    result=_extract_inline(Path(request['path']),request['filename'])
+    if Path(request['filename']).suffix.lower() == '.epub':
+        from epub_reader import extract_epub
+        result = extract_epub(Path(request['path']), request.get('reading'), MAX_TEXT)
+    elif request.get('reading') and Path(request['filename']).suffix.lower() == '.docx':
+        from paper_reader import word_blocks
+        try:
+            result = word_blocks(Path(request['path']))
+        except (OSError, KeyError, ValueError, zipfile.BadZipFile, ET.ParseError):
+            result = [], '无法解析 Word 正文，请检查文件是否加密或损坏'
+    else:
+        result=_extract_inline(Path(request['path']),request['filename'])
     sys.stdout.write(json.dumps(result,ensure_ascii=False))
 
 if __name__=='__main__':

@@ -1,5 +1,5 @@
 #!/bin/bash
-# Builds the phone app without Gradle.
+# Builds the tablet app without Gradle.
 #
 # The app uses only framework classes, so the whole toolchain is aapt2 + javac + d8
 # + apksigner, all of which ship with the Android SDK. That keeps the build
@@ -14,12 +14,12 @@ JAVA_HOME="${JAVA_HOME:-/Library/Java/JavaVirtualMachines/jdk-11.jdk/Contents/Ho
 export JAVA_HOME
 export PATH="$JAVA_HOME/bin:$PATH"
 
-VERSION="1.2.0"
-VERSION_CODE=10200
+VERSION="1.5.0"
+VERSION_CODE=10500
 MIN_SDK=26
 TARGET_SDK=36
 OUT="build"
-APK_NAME="拾页资料库-v${VERSION}-android.apk"
+APK_NAME="拾页手机版-v${VERSION}.apk"
 
 for tool in "$BUILD_TOOLS/aapt2" "$BUILD_TOOLS/d8" "$BUILD_TOOLS/zipalign" "$BUILD_TOOLS/apksigner" "$PLATFORM"; do
     [ -e "$tool" ] || { echo "缺少构建工具：$tool" >&2; exit 1; }
@@ -62,15 +62,18 @@ cp "$OUT/base.apk" "$OUT/unsigned.apk"
 echo "6/6 签名"
 SIGN_MODE="${1:---debug}"
 if [ "$SIGN_MODE" = --debug ]; then
-    # This disposable key is for development only and is never included in source releases.
-    SHIYUE_ANDROID_KEYSTORE="$PWD/$OUT/debug.keystore"
+    # Keep development updates installable over the previous build.
+    SHIYUE_ANDROID_KEYSTORE="$HOME/.android/debug.keystore"
     SHIYUE_ANDROID_ALIAS=androiddebugkey
     export SHIYUE_ANDROID_STORE_PASS=android SHIYUE_ANDROID_KEY_PASS=android
-    keytool -genkeypair -keystore "$SHIYUE_ANDROID_KEYSTORE" -alias "$SHIYUE_ANDROID_ALIAS" \
-        -keyalg RSA -keysize 2048 -validity 365 \
+    if [ ! -f "$SHIYUE_ANDROID_KEYSTORE" ]; then
+        mkdir -p "$(dirname "$SHIYUE_ANDROID_KEYSTORE")"
+        keytool -genkeypair -keystore "$SHIYUE_ANDROID_KEYSTORE" -alias "$SHIYUE_ANDROID_ALIAS" \
+        -keyalg RSA -keysize 2048 -validity 10000 \
         -storepass:env SHIYUE_ANDROID_STORE_PASS -keypass:env SHIYUE_ANDROID_KEY_PASS \
         -dname "CN=Android Debug,O=Development,C=US" >/dev/null 2>&1
-    APK_NAME="拾页资料库-v${VERSION}-android-debug.apk"
+    fi
+    APK_NAME="拾页手机版-v${VERSION}-debug.apk"
 elif [ "$SIGN_MODE" = --release ]; then
     : "${SHIYUE_ANDROID_KEYSTORE:?Set a private keystore path}"
     : "${SHIYUE_ANDROID_ALIAS:?Set the signing alias}"

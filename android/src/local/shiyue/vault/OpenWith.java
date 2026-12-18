@@ -73,10 +73,11 @@ final class OpenWith {
         return lower.endsWith(".html") || lower.endsWith(".htm");
     }
 
-    private static Intent viewIntent(Context context, Pack.Record record) {
-        Uri uri = ShareProvider.uriFor(record);
+    private static Intent viewIntent(Pack.Record record, File remote) {
+        Uri uri = remote == null ? ShareProvider.uriFor(record) : ShareProvider.remoteUri(remote, record.name);
         Intent intent = new Intent(Intent.ACTION_VIEW);
         intent.setDataAndType(uri, mimeOf(record.name));
+        intent.setClipData(android.content.ClipData.newRawUri(record.name, uri));
         intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
         return intent;
     }
@@ -153,17 +154,18 @@ final class OpenWith {
         }
     }
 
-    static boolean openWith(final Activity activity, final Pack.Record record) {
-        Intent intent = viewIntent(activity, record);
+    static boolean openWith(final Activity activity, final Pack.Record record, final File remote) {
+        Intent intent = viewIntent(record, remote);
         if (activity.getPackageManager().resolveActivity(intent, 0) == null) {
-            noHandler(activity, record);
+            noHandler(activity, record, remote);
             return false;
         }
         try {
             activity.startActivity(Intent.createChooser(intent, "用其他应用打开"));
+            if (remote != null) ((ReaderActivity) activity).noteExternalHandoff();
             return true;
         } catch (Exception e) {
-            noHandler(activity, record);
+            noHandler(activity, record, remote);
             return false;
         }
     }
@@ -178,15 +180,14 @@ final class OpenWith {
      * the normal case for a .docx. Offer the two answers that actually work: keep
      * a copy in 下载, or install something that can open it.
      */
-    private static void noHandler(final Activity activity, final Pack.Record record) {
+    private static void noHandler(final Activity activity, final Pack.Record record, final File remote) {
         String extension = extensionOf(record.name);
         new AlertDialog.Builder(activity)
-                .setTitle("手机上还没有能打开 " + (extension.isEmpty() ? "这个格式" : extension) + " 的应用")
-                .setMessage("文件本身是完整的。可以先保存到「下载」，装好 WPS 或 Office 之后再从那里打开；"
-                        + "也可以现在去应用商店安装。")
+                .setTitle("设备上还没有能打开 " + (extension.isEmpty() ? "这个格式" : extension) + " 的应用")
+                .setMessage("可以保存一份文件，也可以在应用商店查找「" + storeQuery(record.name) + "」。")
                 .setPositiveButton("保存到「下载」", new DialogInterface.OnClickListener() {
                     public void onClick(DialogInterface dialog, int which) {
-                        saveToDownloads(activity, record);
+                        saveToDownloads(activity, record, remote);
                     }
                 })
                 .setNeutralButton("去应用商店", new DialogInterface.OnClickListener() {
@@ -221,7 +222,11 @@ final class OpenWith {
     }
 
     static void show(final Activity activity, final Pack.Record record, boolean fromReader) {
-        final boolean html = isHtml(record.name);
+        show(activity, record, fromReader, null);
+    }
+
+    static void show(final Activity activity, final Pack.Record record, boolean fromReader, final File remote) {
+        final boolean html = remote == null && isHtml(record.name);
         String[] actions;
         if (fromReader) {
             actions = html
@@ -238,8 +243,8 @@ final class OpenWith {
                     public void onClick(DialogInterface dialog, int which) {
                         String action = actions[which];
                         if (action.equals("在浏览器中打开")) openInBrowser(activity, record);
-                        else if (action.equals("用其他应用打开…")) openWith(activity, record);
-                        else if (action.equals("保存到「下载」")) saveToDownloads(activity, record);
+                        else if (action.equals("用其他应用打开…")) openWith(activity, record, remote);
+                        else if (action.equals("保存到「下载」")) saveToDownloads(activity, record, remote);
                         else if (action.equals("在应用内阅读")) ReaderActivity.open(activity, record.id);
                     }
                 })
@@ -250,70 +255,97 @@ final class OpenWith {
      * Writes a copy to the shared Downloads folder so the file survives the app and
      * can be opened by anything. On Android 10+ this needs no permission at all.
      */
-    static void saveToDownloads(final Activity activity, final Pack.Record record) {
-        final File source = Library.objectFile(activity, record.sha);
-        if (!source.isFile()) {
-            Toast.makeText(activity, "文件内容不在本机", Toast.LENGTH_SHORT).show();
+    static void saveToDownloads(final Activity activity, final Pack.Record record, File remote) {
+        final File source = remote != null ? remote : Library.objectFile(activity, record.sha);
+        if (remote != null && Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
+            Intent select = new Intent(Intent.ACTION_CREATE_DOCUMENT)
+                    .addCategory(Intent.CATEGORY_OPENABLE).setType(mimeOf(record.name))
+                    .putExtra(Intent.EXTRA_TITLE, record.name)
+                    .putExtra(android.provider.DocumentsContract.EXTRA_INITIAL_URI,
+                            android.provider.DocumentsContract.buildDocumentUri(
+                                    "com.android.externalstorage.documents", "primary:Download"));
+            try {
+                activity.startActivityForResult(select, ReaderActivity.SAVE_REMOTE_DOCUMENT);
+            } catch (android.content.ActivityNotFoundException error) {
+                Toast.makeText(activity, "设备上没有可用的文件保存器", Toast.LENGTH_LONG).show();
+            }
             return;
         }
+        save(activity, record, source, null);
+    }
+
+    static void saveRemoteDocument(Activity activity, File file, Uri destination) {
+        save(activity, null, file, destination);
+    }
+
+    private static void save(final Activity activity, final Pack.Record record, File source, final Uri picked) {
+        // Keep an open descriptor so the user can close the reader during a long copy.
+        final FileInputStream opened;
+        try {
+            opened = new FileInputStream(source);
+        } catch (java.io.IOException e) {
+            Toast.makeText(activity, "文件内容已不可用，请重新打开", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        final Context context = activity.getApplicationContext();
         new Thread(new Runnable() {
-            public void run() {
+            @Override public void run() {
+                Uri pending = null;
                 String message;
-                try {
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                try (InputStream in = opened) {
+                    if (picked != null) {
+                        write(context, in, picked);
+                        message = "文件已保存到所选位置";
+                    } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                         ContentValues values = new ContentValues();
                         values.put(MediaStore.MediaColumns.DISPLAY_NAME, record.name);
                         values.put(MediaStore.MediaColumns.MIME_TYPE, mimeOf(record.name));
-                        values.put(MediaStore.MediaColumns.RELATIVE_PATH,
-                                Environment.DIRECTORY_DOWNLOADS + "/拾页");
-                        values.put(MediaStore.MediaColumns.IS_PENDING, Integer.valueOf(1));
-                        Uri target = activity.getContentResolver()
-                                .insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values);
-                        if (target == null) throw new IllegalStateException("无法在下载目录创建文件");
-                        OutputStream out = activity.getContentResolver().openOutputStream(target);
-                        if (out == null) throw new IllegalStateException("无法写入下载目录");
-                        try {
-                            copy(source, out);
-                        } finally {
-                            out.close();
-                        }
+                        values.put(MediaStore.MediaColumns.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS + "/拾页");
+                        values.put(MediaStore.MediaColumns.IS_PENDING, 1);
+                        pending = context.getContentResolver().insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values);
+                        if (pending == null) throw new java.io.IOException("无法在下载目录创建文件");
+                        write(context, in, pending);
                         values.clear();
-                        values.put(MediaStore.MediaColumns.IS_PENDING, Integer.valueOf(0));
-                        activity.getContentResolver().update(target, values, null, null);
+                        values.put(MediaStore.MediaColumns.IS_PENDING, 0);
+                        if (context.getContentResolver().update(pending, values, null, null) != 1)
+                            throw new java.io.IOException("无法完成保存");
+                        pending = null;
                         message = "已保存到「下载 / 拾页」";
                     } else {
-                        File folder = new File(activity.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS), "拾页");
-                        if (!folder.isDirectory() && !folder.mkdirs()) throw new IllegalStateException("无法创建目录");
+                        File folder = new File(context.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS), "拾页");
+                        if (!folder.isDirectory() && !folder.mkdirs()) throw new java.io.IOException("无法创建目录");
                         File target = new File(folder, record.name);
-                        OutputStream out = new java.io.FileOutputStream(target);
-                        try {
-                            copy(source, out);
-                        } finally {
-                            out.close();
+                        try (OutputStream out = new java.io.FileOutputStream(target)) {
+                            copy(in, out);
                         }
                         message = "已保存到 " + target.getAbsolutePath();
                     }
                 } catch (Exception e) {
                     message = "保存失败：" + (e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage());
+                } finally {
+                    if (pending != null) {
+                        try { context.getContentResolver().delete(pending, null, null); }
+                        catch (RuntimeException ignored) {}
+                    }
                 }
                 final String text = message;
                 activity.runOnUiThread(new Runnable() {
-                    public void run() {
-                        Toast.makeText(activity, text, Toast.LENGTH_LONG).show();
-                    }
+                    @Override public void run() { Toast.makeText(context, text, Toast.LENGTH_LONG).show(); }
                 });
             }
         }).start();
     }
 
-    private static void copy(File source, OutputStream out) throws Exception {
-        InputStream in = new FileInputStream(source);
-        try {
-            byte[] buffer = new byte[64 * 1024];
-            int read;
-            while ((read = in.read(buffer)) > 0) out.write(buffer, 0, read);
-        } finally {
-            in.close();
+    private static void write(Context context, InputStream in, Uri destination) throws Exception {
+        try (OutputStream out = context.getContentResolver().openOutputStream(destination, "wt")) {
+            if (out == null) throw new java.io.IOException("无法写入所选位置");
+            copy(in, out);
         }
+    }
+
+    private static void copy(InputStream in, OutputStream out) throws java.io.IOException {
+        byte[] buffer = new byte[64 * 1024];
+        int read;
+        while ((read = in.read(buffer)) != -1) out.write(buffer, 0, read);
     }
 }

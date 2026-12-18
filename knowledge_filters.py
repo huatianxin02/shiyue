@@ -6,8 +6,9 @@ from knowledge_index import scope_sql
 
 CAPABILITIES = {
     'collection_tree': 1, 'collection_move': 1, 'classify': 1,
-    'knowledge_filters': 1, 'knowledge_metadata': 1,
-    'file_preferences': 1, 'classification_rules': 1,
+    'knowledge_reading_notes': 1, 'knowledge_filters': 1, 'knowledge_metadata': 1,
+    'knowledge_semantic': 1, 'knowledge_pagination': 1, 'storage_compact': 1,
+    'file_preferences': 1, 'classification_rules': 1, 'share_import_receipt': 1,
 }
 FILTER_SCHEMA = {
     'collection_ids': {'type': 'array', 'maxItems': 50, 'items': {'type': 'string', 'pattern': '^[0-9a-f]{32}$'}},
@@ -28,6 +29,10 @@ def http_filters(query):
             if query[key] not in ('true', 'false', '1', '0'):
                 raise ValueError(key + ' 必须为 true 或 false')
             result[key] = query[key] in ('true', '1')
+    if 'mode' in query and query['mode']:
+        result['mode'] = query['mode']
+    if 'cursor' in query and query['cursor']:
+        result['cursor'] = query['cursor']
     return result
 
 

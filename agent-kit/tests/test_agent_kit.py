@@ -189,7 +189,7 @@ class AgentKitTests(unittest.TestCase):
 
     def test_status_and_offline_error_are_actionable(self):
         status = self.call('status')
-        self.assertRegex(status['app_version'],r'^1\.(?:9|10)\.\d+$')
+        self.assertRegex(status['app_version'],r'^1\.(?:9|10|11)\.\d+$')
         self.assertTrue(status['write_compatible'])
         self.assertEqual(status['collection_max_depth'],9)
         self.assertEqual(status['data_path'],str(self.data))

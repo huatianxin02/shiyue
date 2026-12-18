@@ -178,6 +178,10 @@ class CollectionTreeTests(unittest.TestCase):
             self.assertNotIn('parent_id',{r[1] for r in c.execute('PRAGMA table_info(collections)')})
             self.assertEqual(c.execute('PRAGMA quick_check').fetchone()[0],'ok')
             self.assertEqual(c.execute('SELECT collection_id,file_id FROM collection_files').fetchone(),('legacy-id',self.fid))
+        import agent_catalog
+        scope=agent_catalog.ensure_scope(self.v)
+        self.assertEqual(agent_catalog.ensure_scope(self.v),scope)
+        self.assertEqual(self.v.assign_collection(scope['collection'],[self.fid])['member_count'],1)
 
 
 class CollectionTreeHTTPTests(unittest.TestCase):

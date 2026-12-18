@@ -12,7 +12,7 @@ const { JSDOM } = require('jsdom');
 
 const root = path.join(__dirname, '..');
 const html = fs.readFileSync(path.join(root, 'web/index.html'), 'utf8').replace('__VAULT_TOKEN__', 'test-token');
-const app = fs.readFileSync(path.join(root, 'web/app.js'), 'utf8')+'\n'+fs.readFileSync(path.join(root,'web/features.js'),'utf8')+'\n'+fs.readFileSync(path.join(root,'web/discovery.js'),'utf8')+'\n'+fs.readFileSync(path.join(root,'web/organization.js'),'utf8');
+const app = ['appearance.js','reader.js','app.js','study.js'].map(name => fs.readFileSync(path.join(root,'web',name),'utf8')).join('\n')+'\n'+fs.readFileSync(path.join(root,'web/features.js'),'utf8')+'\n'+fs.readFileSync(path.join(root,'web/discovery.js'),'utf8')+'\n'+fs.readFileSync(path.join(root,'web/organization.js'),'utf8');
 
 const stamp = '2026-10-18T10:00:00+00:00';
 const source = (id, name, count) => ({ id, name, root: `/Users/someone/${name}`, mode: 'managed', kind: 'folder', created_at: stamp, last_scan: stamp, count, online: true });
@@ -125,9 +125,10 @@ const file = (id, name, extra = {}) => ({
   collections: [], ...extra
 });
 
-async function boot({ sources = [], jobs = [], impact, files = [], detail, fileImpact, collections = [], folded = [], nativePreferences, mediaCounts = {}, responder } = {}) {
+async function boot({ sources = [], jobs = [], impact, files = [], detail, fileImpact, collections = [], folded = [], nativePreferences, embeddedVault = false, mediaCounts = {}, responder } = {}) {
   const dom = new JSDOM(html, { runScripts: 'outside-only', url: 'http://127.0.0.1:9999/' });
   const { window } = dom;
+  window.requestAnimationFrame = fn => window.setTimeout(fn, 0);
   window.HTMLDialogElement.prototype.showModal = function () { this.open = true; };
   window.HTMLDialogElement.prototype.close = function () {
     // A real <dialog>.close() on a closed dialog is a no-op and fires no event.
@@ -165,7 +166,8 @@ async function boot({ sources = [], jobs = [], impact, files = [], detail, fileI
   };
   for (const key of folded) window.localStorage.setItem('shiyue.fold.' + key, '1');
   const nativeCalls = [];
-  if (nativePreferences) { window.shiyuePreferences = nativePreferences; window.webkit = { messageHandlers: { native: { postMessage: value => nativeCalls.push(value) } } }; }
+  window.shiyueEmbeddedVault = embeddedVault;
+  if (nativePreferences || embeddedVault) { window.shiyuePreferences = nativePreferences; window.webkit = { messageHandlers: { native: { postMessage: value => nativeCalls.push(value) } } }; }
   window.eval(app);
   const flush = async (turns = 6) => { for (let i = 0; i < turns; i++) await new Promise(r => window.setTimeout(r, 0)); };
   await flush();
@@ -950,4 +952,267 @@ test('分类规则保存不入库，规则编辑带版本，预览冲突阻止�
  }});
  try{app.doc.querySelector('#classification-rules-open').click();await app.flush();app.doc.querySelector('#rule-name').value='成品';app.doc.querySelector('#rule-path').value='/成品/';app.doc.querySelector('#rule-extensions').value='md';app.doc.querySelector('#rule-collection').value='c1';app.doc.querySelector('#rule-tags').value='状态:成品';app.doc.querySelector('#classification-rule-form').dispatchEvent(new app.window.Event('submit',{cancelable:true}));await app.flush();assert.equal(app.calls.some(c=>c.route==='/api/discovery/import'),false);assert.equal(saved.conditions.path_contains,'/成品/');assert.deepEqual(saved.conditions.extensions,['.md']);app.doc.querySelector('#rule-tags').value='状态:校对';app.doc.querySelector('#classification-rule-form').dispatchEvent(new app.window.Event('submit',{cancelable:true}));await app.flush();assert.equal(app.calls.filter(c=>c.route==='/api/classification/rule')[1].body.expected_version,1);
  }finally{app.close();}
+});
+
+test('书页阅读保留无标题序言、引用、表格和主题，迟到的旧文件不会覆盖新文件', async () => {
+  const app = await boot();
+  try {
+    const { PaperReader } = app.window;
+    const $ = selector => app.doc.querySelector(selector);
+    const id = PaperReader.begin('文稿.html','first');
+    const payload = {key:'a'.repeat(64), markup:'<article><h1>文稿</h1><section id="paper-src-1"><p>引言正文</p></section><section id="paper-src-2"><h2>札记</h2><blockquote>诗句</blockquote><table><tr><td>词目</td></tr></table></section></article>',labels:{'paper-src-1':'引子','paper-src-2':'札记'}};
+    await PaperReader.finish(id,payload);
+    assert.deepEqual([...app.doc.querySelectorAll('#paper-toc button')].map(n=>n.textContent),['引子','札记']);
+    assert.equal($('#paper-body table td').textContent,'词目');
+    assert.equal($('#paper-body blockquote').textContent,'诗句');
+    const dialog=$('#paper-reader');
+    [...dialog.querySelectorAll('[data-appearance] button')].find(b=>b.textContent==='夜读').click();
+    [...dialog.querySelectorAll('[data-appearance] button')].find(b=>b.textContent==='大').click();
+    await app.flush();
+    assert.equal(app.doc.documentElement.dataset.paperTheme,'dark');
+    assert.equal([...app.doc.querySelectorAll('#settings-dialog button')].find(b=>b.textContent==='夜读').getAttribute('aria-pressed'),'true');
+    assert.deepEqual(app.calls.filter(r=>r.route==='/api/reader/appearance').at(-1).body,{theme:'dark',size:'large'});
+    const next=PaperReader.begin('第二份.txt','second');
+    await PaperReader.finish(id,payload);
+    assert.equal($('#paper-body').textContent,'');
+    await PaperReader.finish(next,{key:'b'.repeat(64),markup:'<p>文稿二</p>'});
+    assert.equal($('#paper-body h1').textContent,'第二份');
+    $('#paper-close').click();
+    assert.equal(dialog.open,false);
+    assert.equal($('#paper-body').textContent,'');
+  } finally { app.close(); }
+});
+
+test('EPUB 回目优先于目录文本，章节跳转可续读，关闭后清空书内状态',async () => {
+  const app=await boot();
+  try {
+    const $=selector=>app.doc.querySelector(selector);
+    const reader=app.window.PaperReader;
+    assert.equal(reader.supports('读本.EPUB'),true);
+    const page=(title,text,markup)=>({title,text,markup,toc:[['',title]]});
+    const payload={key:'a'.repeat(64),images:[],pages:[
+      page('目录','序言 正章','<p>序言 正章</p>'),
+      page('序言','序言','<p>序言</p>'),
+      page('正章','正章 云中','<h1>正章</h1><p>云中<a href="#paper-src-1-">跳转</a></p>')]};
+    await reader.finish(reader.begin('书.epub','epub'),payload);
+    const input=$('#epub-query');
+    input.value='正章';input.dispatchEvent(new app.window.Event('input'));
+    input.dispatchEvent(new app.window.KeyboardEvent('keydown',{key:'Enter',bubbles:true}));
+    assert.equal($('#epub-position').textContent,'3 / 3');
+    assert.equal($('#paper-body mark').textContent,'正章');
+    $('#paper-body a').click();
+    assert.equal($('#epub-position').textContent,'2 / 3');
+    $('#paper-close').click();await app.flush();
+    assert.equal(app.calls.filter(call=>call.route==='/api/reader/mark').at(-1).body.mark.section,1);
+    assert.equal(input.value,'');
+    assert.equal($('#epub-controls').hidden,true);
+  } finally {app.close();}
+});
+
+test('从库内详情进入书页阅读，保留原件操作与扫描件翻页入口', async () => {
+  const book=file('sample','研究文稿.pdf',{chunks:[],versions:[]});
+  const app=await boot({files:[book],detail:book,responder:(route) => {
+    if(route==='/api/files/sample/paper')return {key:'d'.repeat(64),markup:'<h2>第 1 页</h2><p>样本文字</p>'};
+  }});
+  try {
+    app.doc.querySelector('button[aria-label="查看 研究文稿.pdf"]').click(); await app.flush();
+    assert.ok(app.doc.querySelector('#read-inside'));
+    assert.ok(app.doc.querySelector('#open-original'));
+    app.doc.querySelector('#paper-read-indexed').click(); await app.flush();
+    assert.equal(app.doc.querySelector('#paper-reader').open,true);
+    assert.equal(app.doc.querySelector('#paper-body p').textContent,'样本文字');
+    assert.equal(app.doc.querySelector('#paper-toc button').textContent,'第 1 页');
+    assert.ok(!app.calls.some(r=>r.route==='/api/import'));
+  } finally {app.close();}
+});
+
+test('内嵌藏页从侧栏打开，批量加密仅传选中标识并区分完成与取消', async () => {
+  const first = file('f1','第一份.txt');
+  const app = await boot({embeddedVault:true, files:[first,file('f2','第二份.txt')], detail:{...first,chunks:[],versions:[]}});
+  try {
+    const find = selector => app.doc.querySelector(selector);
+    assert.equal(find('#vault-workspace').hidden, false);
+    find('#vault-workspace').click();
+    assert.equal(app.nativeCalls.pop().action, 'vault-workspace');
+    find('[data-select="f2"]').click();
+    assert.equal(find('#encrypt-selection').hidden, false);
+    find('#encrypt-selection').click();
+    assert.deepEqual(JSON.parse(JSON.stringify(app.nativeCalls.pop())), {action:'vault-files',ids:['f2']});
+    app.window.dispatchEvent(new app.window.CustomEvent('native-vault-return',{detail:{pick:false,completed:[]}}));
+    await app.flush();
+    assert.equal(find('[data-select="f2"]').checked, true);
+    app.window.dispatchEvent(new app.window.CustomEvent('native-vault-return',{detail:{pick:false,completed:['f2']}}));
+    await app.flush();
+    assert.equal(find('#selection-bar').hidden, true);
+    find('[data-file="f1"]').click();
+    await app.flush();
+    find('#encrypt-detail').click();
+    assert.deepEqual(JSON.parse(JSON.stringify(app.nativeCalls.pop())), {action:'vault-files',ids:['f1']});
+  } finally { app.close(); }
+});
+
+test('普通浏览器隐藏本机加密入口', async () => {
+  const app = await boot({files:[file('f1','文稿.txt')]});
+  try {
+    app.doc.querySelector('[data-select="f1"]').click();
+    assert.equal(app.doc.querySelector('#vault-workspace').hidden, true);
+    assert.equal(app.doc.querySelector('#encrypt-selection').hidden, true);
+  } finally { app.close(); }
+});
+
+test('书架搜索作者、打开书、同章重复命中精确跳转并清空筛选',async()=>{
+  const page={title:'上卷',toc:[['','上卷']],text:'初见山水。\n再见山水。',markup:'<p>初见山水。</p><p>再见山水。</p>'};
+  const app=await boot({responder:route=>{
+    if(route==='/api/reader/books')return {books:[{id:'b',name:'山居.epub',notes:0}]};
+    if(route.startsWith('/api/reader/cover?'))return {author:'林先生',title:'山居',sections:1};
+    if(route==='/api/files/b/paper')return {pages:[page],images:[],key:'f'.repeat(64),sha:'4'.repeat(64),file_id:'b'};
+    if(route.startsWith('/api/reader/desk?'))return {id:'b',extraction:'e',notes:[]};
+  }});
+  try{
+    const $=s=>app.doc.querySelector(s);
+    $('[data-view=shelf]').click();await app.flush();
+    assert.equal($('.library-panel').hidden,true);
+    $('#shelf-search').value='林先生';$('#shelf-search').dispatchEvent(new app.window.Event('input'));
+    $('.shelf-read').click();await app.flush();
+    $('#epub-query').value='山水';$('#epub-query').dispatchEvent(new app.window.Event('input'));
+    $('#hit-next').click();assert.equal($('#paper-body p:first-child mark').textContent,'山水');
+    $('#hit-next').click();assert.equal($('#paper-body p:last-child mark').textContent,'山水');
+    $('#hit-back').click();assert.equal($('#paper-body p:first-child mark').textContent,'山水');
+    $('#paper-close').click();await app.flush();
+    $('[data-view=all]').click();await app.flush();
+    assert.equal($('#bookshelf').hidden,true);assert.equal($('.library-panel').hidden,false);
+  }finally{app.close();}
+});
+
+test('批注默认私有，模型摘要在点击保存前不写入，按章节引用',async()=>{
+  const page={title:'旧日',toc:[['','旧日']],text:'晴日游山。',markup:'<p>晴日游山。</p>'};
+  const app=await boot({responder:(route,body)=>{
+    if(route.startsWith('/api/reader/desk?'))return {id:'book',extraction:'version',notes:[],sha:'a'.repeat(64)};
+    if(route==='/api/reader/models')return {models:[{name:'本机',key:'m'}]};
+    if(route==='/api/reader/summary')return {model:'m',evidence:[{at:0,quote:'晴日游山',point:'上山'}]};
+    if(route==='/api/reader/note')return {...body,id:'note',extraction_id:'version',label:'旧日'};
+  }});
+  try{
+    const $=s=>app.doc.querySelector(s);
+    const reader=app.window.PaperReader;
+    await reader.finish(reader.begin('书.epub','demo'),{sha:'a'.repeat(64),file_id:'book',key:'b'.repeat(64),pages:[page],images:[]});
+    $('#study-ai').click();await app.flush();$('#study-generate').click();await app.flush();
+    assert.equal($('#ink-shared').checked,false);
+    assert.equal(app.calls.filter(c=>c.route==='/api/reader/note').length,0);
+    $('.draft-point').value='晴天登山';$('.draft-point').dispatchEvent(new app.window.Event('input'));
+    $('#ink-submit').click();await app.flush();
+    const saved=app.calls.find(c=>c.route==='/api/reader/note').body;
+    assert.equal(saved.evidence[0].point,'晴天登山');assert.equal(saved.evidence[0].quote,'晴日游山');
+    assert.equal(saved.section,0);assert.equal(saved.shared,false);assert.equal(saved.extraction,'version');
+  }finally{app.close();}
+});
+
+test('EPUB 逐处查找首命中在偏移 0 时不吞掉同节后续命中',async()=>{
+  const page={title:'第一回 宴桃园豪杰三结义',toc:[['','第一回 宴桃园豪杰三结义']],
+    text:'第一回 宴桃园豪杰三结义\n话说天下大势，再提第一回，又见第一回。',
+    markup:'<h1>第一回 宴桃园豪杰三结义</h1><p>话说天下大势，再提第一回，又见第一回。</p>'};
+  const app=await boot();
+  try{
+    const $=s=>app.doc.querySelector(s);
+    const reader=app.window.PaperReader;
+    await reader.finish(reader.begin('三国.epub','o0'),{key:'e'.repeat(64),images:[],pages:[page]});
+    $('#epub-query').value='第一回';$('#epub-query').dispatchEvent(new app.window.Event('input'));
+    assert.equal($('#epub-count').textContent,'共 3 处');
+    $('#hit-next').click();assert.equal($('#epub-count').textContent,'1 / 3 处');
+    $('#hit-next').click();assert.equal($('#epub-count').textContent,'2 / 3 处');
+    $('#hit-next').click();assert.equal($('#epub-count').textContent,'3 / 3 处');
+  }finally{app.close();}
+});
+
+test('离线 EPUB 打开继承在线章节位置并保存真实章节号',async()=>{
+  const pages=[
+    {title:'第一回',toc:[['','第一回']],section:11,text:'天下大势。',markup:'<p>天下大势。</p>'},
+    {title:'第二回',toc:[['','第二回']],section:12,text:'张翼德怒鞭督邮。',markup:'<p>张翼德怒鞭督邮。</p>'},
+  ];
+  const app=await boot({responder:route=>{
+    if(route.startsWith('/api/reader/mark?'))return {mark:null};
+    if(route.startsWith('/api/reader/desk?'))return {id:'b1',sha:'1'.repeat(64),extraction:'ex1',edition:'ed1',mark:{section:12,ratio:.6,within:.2,edition:'ed1'},notes:[]};
+  }});
+  try{
+    const $=s=>app.doc.querySelector(s);
+    const reader=app.window.PaperReader;
+    await reader.finish(reader.begin('三国.epub','off1'),{key:'c'.repeat(64),sha:'1'.repeat(64),file_id:'b1',offline:true,images:[],pages});
+    assert.equal($('#epub-position').textContent,'2 / 2');
+    $('#epub-prev').click();
+    $('#paper-close').click();await app.flush();
+    const saved=app.calls.filter(c=>c.route==='/api/reader/mark').at(-1).body.mark;
+    assert.equal(saved.section,11);
+  }finally{app.close();}
+});
+
+test('增量备份存在离线外部原件时默认阻止启动，显式勾选后允许跳过并传参',async()=>{
+  const app=await boot({responder:(route,body)=>route==='/api/repository/plan'?{
+    objects:body.allow_offline_external?1:2,total_bytes:100,new_bytes_estimate:50,reuse_bytes_estimate:0,
+    database_bytes:10,free_bytes:1e9,include_external:true,allow_offline_external:Boolean(body.allow_offline_external),
+    offline_external_objects:1,same_volume:false,notice:body.allow_offline_external?'将跳过 1 个离线原件':'默认中止'
+  }:undefined});
+  try{
+    const $=s=>app.doc.querySelector(s);
+    assert.equal($('#repository-allow-offline').disabled,true);
+    $('#repository-path').value='/Volumes/backup/shiyue';
+    $('#repository-external').checked=true;$('#repository-external').dispatchEvent(new app.window.Event('change'));
+    assert.equal($('#repository-allow-offline').disabled,false);
+    $('#repository-plan').click();await app.flush();
+    assert.equal($('#repository-start').disabled,true);
+    assert.match($('#repository-summary').textContent,/离线外部原件 1 个/);
+    $('#repository-allow-offline').checked=true;$('#repository-allow-offline').dispatchEvent(new app.window.Event('change'));
+    $('#repository-plan').click();await app.flush();
+    assert.equal($('#repository-start').disabled,false);
+    $('#repository-start').click();await app.flush();
+    assert.deepEqual(app.calls.find(c=>c.route==='/api/repository/backup').body,{path:'/Volumes/backup/shiyue',include_external:true,allow_offline_external:true});
+  }finally{app.close();}
+});
+
+test('资料健康提供数据库压缩瘦身入口并提交维护任务',async()=>{
+  const app=await boot({responder:route=>{
+    if(route==='/api/health')return {offline:[],unique:[],changed:[],missing:[],failed_jobs:0,last_backup:null,auto_backup:true,disk_free:1e9,knowledge:{passages:120,extractions:10,notes:2,counts_consistent:true,db_bytes:50*1024*1024}};
+    if(route==='/api/maintenance/compact')return {job_id:'compact1'};
+  }});
+  try{
+    app.doc.querySelector('#health-button').click();await app.flush();
+    assert.match(app.doc.querySelector('#health-body').textContent,/数据库/);
+    app.doc.querySelector('#compact-db').click();await app.flush();
+    assert.ok(app.calls.some(c=>c.route==='/api/maintenance/compact'));
+  }finally{app.close();}
+});
+
+test('AI 知识库支持本地语义配置、增量构建与游标翻页',async()=>{
+  let searchCall=0;
+  const app=await boot({responder:(route,body)=>{
+    if(route.startsWith('/api/knowledge/info'))return {files:2,passages:10};
+    if(route.startsWith('/api/knowledge/config'))return {mcpServers:{}};
+    if(route==='/api/knowledge/semantic/status')return {enabled:true,endpoint:'http://127.0.0.1:1234',model_key:'text-embedding-qwen3-embedding-4b',dim:512,total_eligible_passages:10,embedded_passages:8,coverage:0.8,vector_bytes:4096,service_online:true,available_models:[{key:'text-embedding-qwen3-embedding-4b',name:'text-embedding-qwen3-embedding-4b'}]};
+    if(route==='/api/knowledge/semantic/config')return {enabled:body.enabled,endpoint:body.endpoint,model_key:body.model_key,dim:body.dim};
+    if(route==='/api/knowledge/semantic/build')return {job_id:'embed1'};
+    if(route.startsWith('/api/knowledge/search')){
+      searchCall+=1;
+      if(searchCall===1)return {results:[{id:'f1',title:'第一页.md',snippet:'首条',retrieval:'hybrid',collections:[]}],next_cursor:'p:1',search_mode_used:'hybrid'};
+      return {results:[{id:'f2',title:'第二页.md',snippet:'次条',retrieval:'semantic',collections:[]}],next_cursor:null,search_mode_used:'hybrid'};
+    }
+  }});
+  try{
+    const $=s=>app.doc.querySelector(s);
+    $('#knowledge-button').click();await app.flush();
+    const sem=$('#knowledge-semantic');sem.open=true;sem.dispatchEvent(new app.window.Event('toggle'));await app.flush();
+    assert.match($('#semantic-status').textContent,/LM Studio 在线/);
+    assert.match($('#semantic-status').textContent,/8\/10/);
+    $('#save-semantic-config').click();await app.flush();
+    assert.equal(app.calls.find(c=>c.route==='/api/knowledge/semantic/config').body.dim,512);
+    $('#build-semantic-index').click();await app.flush();
+    assert.deepEqual(app.calls.find(c=>c.route==='/api/knowledge/semantic/build').body,{incremental:true});
+    $('#knowledge-query').value='概念检索';
+    $('#knowledge-mode').value='hybrid';
+    $('#knowledge-search-form').dispatchEvent(new app.window.Event('submit',{cancelable:true}));await app.flush();
+    assert.match($('#knowledge-results').textContent,/\[混合\]/);
+    assert.ok($('#knowledge-more'));
+    $('#knowledge-more').click();await app.flush();
+    assert.match($('#knowledge-results').textContent,/第二页\.md/);
+    const secondSearch=app.calls.filter(c=>c.route.startsWith('/api/knowledge/search'))[1];
+    assert.equal(new URL(secondSearch.route,'http://local').searchParams.get('cursor'),'p:1');
+  }finally{app.close();}
 });

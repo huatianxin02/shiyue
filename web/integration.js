@@ -127,7 +127,7 @@ function renderCatalog() {
     <span class="badge ${item.task_state === 'accepted' ? '' : 'warn'}">${esc(names[item.task_state] || item.task_state)}</span>
     <span class="badge">${esc(names[item.publish_state] || item.publish_state)}</span>
     <p class="meta">${size(item.bytes)} · SHA ${esc(item.sha256.slice(0,12))} · ${esc(item.attempt)}</p>
-    ${item.import_id ? `<p class="meta">${item.shared ? '本次加入小鲸成果分类' : '本次仅保存资料'}</p>` : ''}
+    ${item.import_id ? `<p class="meta">${item.shared ? '已核对小鲸成果分类' + (item.text_indexed ? ' · 已有正文' : ' · 正文索引待核对') : item.failure_stage === 'classification' ? '文件已保存，分类失败' : item.share_choice === 1 ? '共享分类待核对' : '本次仅保存资料'}</p>` : ''}
     ${item.label ? `<p>${esc(item.label)}</p>` : ''}${item.error ? `<p class="warn-text">${esc(item.error)}</p>` : ''}
     ${item.content_version_count > 1 ? `<p class="fine">相同内容共 ${item.content_version_count} 个登记版本${inPage > 1 ? '，本页已合并 ' + inPage + ' 条' : ''}</p>` : ''}
     <div class="actions"><button data-artifact="${esc(item.id)}">查看与管理</button>
@@ -151,7 +151,10 @@ function detail(identifier) {
   $('#label').value = selected.label;
   $('#note').value = selected.note;
   $('#hidden').checked = Boolean(selected.hidden);
-  $('#publish-share').checked = Boolean(selected.shared);
+  $('#publish-share').checked = Boolean(selected.shared) || selected.share_choice === 1;
+  const classificationRetry = selected.failure_stage === 'classification' && selected.publish_state === 'error';
+  $('#publish').textContent = classificationRetry ? '仅重试分类' : '保存到拾页';
+  $('#publish-share').disabled = classificationRetry;
   $('#publish').disabled = ['queued', 'importing', 'published'].includes(selected.publish_state) || !selected.ended;
   $('#copy-citation').disabled = !selected.file_id;
   $('#set-final').textContent = selected.is_final ? '取消最终稿标记' : '指定为最终稿';
@@ -194,7 +197,9 @@ function renderNotifications(rows) {
 }
 
 function referenceFromResult(result) {
-  return {id:result.id || result.file_id, sha256:result.sha256, extraction_sha256:result.extraction_sha256 || '', title:result.title || result.name || result.id, citation:result.citation || 'shiyue://files/' + (result.id || result.file_id)};
+  return {...(result.passage_id ? {passage_id:result.passage_id} : {}),
+      ...(Number.isInteger(result.chunk_index) ? {chunk_index:result.chunk_index} : {}),
+      ...(Number.isInteger(result.match_offset) ? {match_offset:result.match_offset} : {}), id:result.id || result.file_id, sha256:result.sha256, extraction_sha256:result.extraction_sha256 || '', title:result.title || result.name || result.id, citation:result.citation || 'shiyue://files/' + (result.id || result.file_id)};
 }
 
 function renderReferences() {
@@ -233,7 +238,7 @@ $('#dispatch').onsubmit = guard(async event => {
   button.disabled = true;
   try {
     const result = await api('requests', {prompt:$('#prompt').value, worker:$('#worker').value, members, request_key:requestKey,
-      references:references.map(reference => ({id:reference.id, sha256:reference.sha256, ...(reference.extraction_sha256 ? {extraction_sha256:reference.extraction_sha256} : {})}))});
+      references:references.map(({title,citation,extraction_sha256,...reference}) => ({...reference,...(extraction_sha256 ? {extraction_sha256} : {})}))});
     requestKey = crypto.randomUUID();
     message('已登记 ' + result.id + '，参考资料将随任务保留。');
     await refresh();
@@ -285,7 +290,7 @@ $('#download').onclick = guard(async () => {
 });
 $('#publish').onclick = guard(async () => {
   const draft = selected.task_state !== 'accepted';
-  if (!confirm(`${draft ? '这是尚未验收的保留稿。\n' : ''}将此版本托管复制到拾页${$('#publish-share').checked ? '并加入小鲸成果分类' : ''}？\n${selected.path}\nSHA ${selected.sha256}`)) return;
+  if (!confirm(selected.failure_stage === 'classification' && selected.publish_state === 'error' ? '重试小鲸成果分类？将沿用已保存的文件。' : `${draft ? '这是尚未验收的保留稿。\n' : ''}将此版本托管复制到拾页${$('#publish-share').checked ? '并加入小鲸成果分类' : ''}？\n${selected.path}\nSHA ${selected.sha256}`)) return;
   await api('publish', {id:selected.id, sha256:selected.sha256, confirmed:true, allow_draft:draft, share:$('#publish-share').checked});
   message('已登记入库请求');
   $('#detail').close();

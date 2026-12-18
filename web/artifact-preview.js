@@ -105,7 +105,7 @@
       frame.referrerPolicy = 'no-referrer';
       frame.title = name + ' 静态预览';
       frame.srcdoc = staticHtml(new TextDecoder().decode(bytes));
-      frame.style.cssText = 'width:100%;height:65vh;border:1px solid #bdccc3;border-radius:8px;background:white';
+      frame.style.cssText = 'width:100%;height:65vh;border:1px solid var(--line);border-radius:5px;background:var(--paper)';
       content.append(frame);
       help.textContent = '静态 HTML 预览 · 资源内嵌内容可显示 · SHA-256 已核对';
     } else if (format === 'image') {
@@ -120,7 +120,7 @@
       frame.referrerPolicy = 'no-referrer';
       frame.title = name + ' PDF 预览';
       frame.src = objectUrl;
-      frame.style.cssText = 'width:100%;height:65vh;border:1px solid #bdccc3;border-radius:8px';
+      frame.style.cssText = 'width:100%;height:65vh;border:1px solid var(--line);border-radius:8px';
       content.append(frame);
       help.textContent = 'PDF 使用浏览器阅读器显示。也可下载后用本机阅读器打开。';
     } else if (format === 'text' && bytes.byteLength <= 8 * 1024 * 1024) {

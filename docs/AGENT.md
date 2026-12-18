@@ -23,4 +23,8 @@ HTTP 管理 API 只监听 `127.0.0.1`，验证 Host、Origin 和 `X-Vault-Token`
 
 `runtime.json` 具有所有者会话信息，不可发送给模型、附入回执或纳入开源仓库。限定 profile 的 MCP 适合日常问答；所有者 CLI 仅交给已获授权的本机执行者。
 
-Agent 接入包 1.3.0 可运行 `shiyue_agent.py --app /path/to/拾页资料库.app self-test`，会创建隔离临时库并清理，不接触真实个人库。未知版本或缺少能力字段时停止写入，保留只读操作。
+Agent 接入包 1.4.0 可运行 `shiyue_agent.py --app /path/to/拾页资料库.app self-test`，会创建隔离临时库并清理，不接触真实个人库。未知版本或缺少能力字段时停止写入，保留只读操作。
+
+## 协作台入库回执
+
+使用本机应用凭证向 `GET /api/integration/status` 查询当前资料库、版本、暂停状态以及等待和运行的任务数。用户选择将本次成果共享给小鲸时，调用 `POST /api/integration/scope`，返回 `share_import: 1` 表示支持按回执共享。随后向 `POST /api/integration/share-import` 提交 `job_id` 与拾页回执的 `updated_at`（字段名 `receipt_updated_at`）。单份登记成果还可提交 `expected_sha`。成功响应包含同一回执版本、目标分类 ID 和已核对数量。缺少完整清单、文件已换版或进了回收站时整批退出。只入库时沿用原导入接口。

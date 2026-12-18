@@ -43,6 +43,7 @@ final class Pack {
     private static final Pattern SHA = Pattern.compile("[0-9a-f]{64}");
     private static final long MAX_MANIFEST = 64L * 1000 * 1000;
     private static final int MAX_ENTRIES = 1000003;
+    private static final int MAX_SHELVES_PER_FILE = 500;
     /** Objects at or below this size are verified in memory; larger ones stream. */
     private static final long IN_MEMORY_LIMIT = 8L * 1024 * 1024;
 
@@ -76,6 +77,29 @@ final class Pack {
         long size;
         List<String> shelves = new ArrayList<String>();
 
+        final Map<String, Set<List<String>>> pathsByShelf = new LinkedHashMap<>();
+
+        void addPath(String shelf, List<String> path) {
+            if (!shelves.contains(shelf)) shelves.add(shelf);
+            Set<List<String>> paths = pathsByShelf.get(shelf);
+            if (paths == null) {
+                paths = new LinkedHashSet<>();
+                pathsByShelf.put(shelf, paths);
+            }
+            paths.add(path);
+        }
+
+        Set<List<String>> pathsFor(String shelf) {
+            Set<List<String>> paths = pathsByShelf.get(shelf);
+            return paths == null ? Collections.singleton(Collections.singletonList(shelf)) : paths;
+        }
+
+        List<List<String>> collectionPaths() {
+            Set<List<String>> paths = new LinkedHashSet<>();
+            for (String shelf : shelves) paths.addAll(pathsFor(shelf));
+            return new ArrayList<>(paths);
+        }
+
         Map<String, Object> toJson() {
             Map<String, Object> map = new LinkedHashMap<String, Object>();
             map.put("id", id);
@@ -86,7 +110,11 @@ final class Pack {
             map.put("starred", Integer.valueOf(starred));
             map.put("added_at", addedAt);
             map.put("source_name", source);
-            map.put("collections", new ArrayList<String>(shelves));
+            List<List<String>> paths = collectionPaths();
+            Set<String> leaves = new LinkedHashSet<>();
+            for (List<String> path : paths) leaves.add(path.get(path.size() - 1));
+            map.put("collections", new ArrayList<>(leaves));
+            map.put("collection_paths", paths);
             return map;
         }
     }
@@ -129,7 +157,8 @@ final class Pack {
             if (manifestEntry == null || checksEntry == null || rootEntry == null) {
                 throw new IOException("这不是拾页资料包：缺少清单文件");
             }
-            if (manifestEntry.getSize() > MAX_MANIFEST || checksEntry.getSize() > MAX_MANIFEST) {
+            if (manifestEntry.getSize() > MAX_MANIFEST || checksEntry.getSize() > MAX_MANIFEST
+                    || rootEntry.getSize() > 100) {
                 throw new IOException("资料包清单过大");
             }
 
@@ -178,12 +207,12 @@ final class Pack {
                 if (!record.sha.equals(checks.get("objects/" + record.sha))) {
                     throw new IOException("对象校验记录不一致");
                 }
-                if (record.name.isEmpty() || record.name.length() > 1000
+                if (record.name.isEmpty() || characterCount(record.name) > 1000
                         || record.name.indexOf('/') >= 0 || record.name.indexOf('\\') >= 0) {
                     throw new IOException("文件名不合法");
                 }
                 record.tags = joinTags(item.get("tags"));
-                record.shelves.addAll(readShelves(item.get("collections")));
+                readCollections(record, item);
                 for (String shelf : record.shelves) summary.shelves.add(shelf);
 
                 ZipEntry object = entries.get("objects/" + record.sha);
@@ -262,7 +291,7 @@ final class Pack {
         if (list.size() > 50) throw new IOException("标签过多");
         StringBuilder text = new StringBuilder();
         for (Object tag : list) {
-            if (!(tag instanceof String) || ((String) tag).length() > 80) throw new IOException("标签格式不合法");
+            if (!(tag instanceof String) || characterCount((String) tag) > 80) throw new IOException("标签格式不合法");
             if (text.length() > 0) text.append('\u0001');
             text.append((String) tag);
         }
@@ -273,14 +302,47 @@ final class Pack {
         List<String> out = new ArrayList<String>();
         if (shelves == null) return out;
         List<Object> list = Json.asList(shelves);
-        if (list.size() > 20) throw new IOException("分类过多");
+        if (list.size() > MAX_SHELVES_PER_FILE) throw new IOException("单份资料的分类数超过 500");
         for (Object name : list) {
             if (!(name instanceof String)) throw new IOException("分类格式不合法");
             String clean = ((String) name).trim();
-            if (clean.isEmpty() || clean.length() > 40) throw new IOException("分类格式不合法");
+            if (clean.isEmpty() || characterCount((String) name) > 40) throw new IOException("分类格式不合法");
             if (!out.contains(clean)) out.add(clean);
         }
         return out;
+    }
+
+    static void readCollections(Record record, Map<String, Object> item) throws IOException {
+        List<String> shelves = readShelves(item.get("collections"));
+        Object rawPaths = item.get("collection_paths");
+        if (rawPaths == null) {
+            record.shelves.addAll(shelves);
+            return;
+        }
+        List<Object> paths = Json.asList(rawPaths);
+        if (paths.size() > MAX_SHELVES_PER_FILE) throw new IOException("分类路径数超过 500");
+        for (Object raw : paths) {
+            List<String> path = readPath(raw);
+            record.addPath(path.get(path.size() - 1), path);
+        }
+    }
+
+    static List<String> readPath(Object raw) throws IOException {
+        List<Object> parts = Json.asList(raw);
+        if (parts.isEmpty() || parts.size() > 9) throw new IOException("分类路径需要 1–9 级名称");
+        List<String> path = new ArrayList<>();
+        for (Object part : parts) {
+            if (!(part instanceof String)) throw new IOException("分类路径含有无效名称");
+            String name = ((String) part).replaceAll("[\\p{Z}\\s\\u0085]+", " ").trim();
+            if (name.isEmpty() || characterCount(name) > 40 || name.matches(".*[\\x00-\\x1f].*"))
+                throw new IOException("分类路径含有无效名称");
+            path.add(name);
+        }
+        return path;
+    }
+
+    static int characterCount(String text) {
+        return text.codePointCount(0, text.length());
     }
 
     private static String nameOf(List<Record> records, String sha) {
@@ -334,7 +396,12 @@ final class Pack {
         summary.files = records.size();
 
         Set<String> shas = new LinkedHashSet<String>();
-        for (Record record : records) shas.add(record.sha);
+        for (Record record : records) {
+            if (record.collectionPaths().size() > MAX_SHELVES_PER_FILE) {
+                throw new IOException("单份资料的分类数超过 500：" + record.name);
+            }
+            shas.add(record.sha);
+        }
         List<String> ordered = new ArrayList<String>(shas);
         Collections.sort(ordered);
         summary.objects = ordered.size();
@@ -484,7 +551,7 @@ final class Pack {
         return out.toByteArray();
     }
 
-    private static MessageDigest newSha256() {
+    static MessageDigest newSha256() {
         try {
             return MessageDigest.getInstance("SHA-256");
         } catch (Exception e) {

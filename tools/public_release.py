@@ -15,8 +15,9 @@ import tempfile
 import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
-MODULES = ['vault.py','vault_features.py','server.py','media.py','safe_content.py',
-    'document_extract.py','knowledge_mcp.py','knowledge_index.py','knowledge_filters.py',
+MODULES = ['vault.py','vault_features.py','server.py','media.py','safe_content.py','paper_reader.py','epub_reader.py','reading_desk.py','local_summary.py','private_project.py','original_lock.py',
+    'lan_share.py','lan_reading.py','lan_transfer.py',
+    'document_extract.py','knowledge_mcp.py','knowledge_index.py','knowledge_filters.py','semantic_search.py',
     'chinese_search.py','source_watch.py','backup_store.py','collection_tree.py',
     'organization.py','disk_discovery.py','agent_catalog.py','agent_ingest.py']
 FILES = MODULES + ['README.md','LICENSE','SECURITY.md','CONTRIBUTING.md','CHANGELOG.md',
@@ -29,7 +30,7 @@ FILES = MODULES + ['README.md','LICENSE','SECURITY.md','CONTRIBUTING.md','CHANGE
     '.github/workflows/ci.yml','.github/dependabot.yml','.github/ISSUE_TEMPLATE/bug_report.yml']
 TREES = {'web':{'.html','.css','.js'}, 'native':{'.swift'}, 'tests':{'.py','.cjs','.swift'},
     'docs':{'.md'}, 'tools':{'.py'}, 'examples':{'.md'},
-    'android/src':{'.java'}, 'android/res':{'.xml','.png'}, 'android/test/local':{'.java'}}
+    'android/src':{'.java'}, 'android/res':{'.xml','.png','.pem'}, 'android/test/local':{'.java'}}
 KIT = ['AGENTS.md','使用说明.md','给Agent的任务开头.txt','接口契约.json','checksums.json',
        'shiyue_agent.py','self_test.py','tests/test_agent_kit.py']
 PRIVATE_NAMES = {'runtime.json','library.sqlite3','app.log','.env','.DS_Store'}
@@ -141,7 +142,7 @@ def export_app(output, root=ROOT):
     scan(paths,app)
     runtime=app/'Contents/Resources/runtime'
     expected={str(p.relative_to(root)) for p in source_files(root) if str(p.relative_to(root)).startswith(('vendor/','web/'))}
-    expected|=set(MODULES)|{'bin/MediaProbe','bin/DocumentProbe','bin/EventWatch'}
+    expected|=set(MODULES)|{'bin/MediaProbe','bin/DocumentProbe','bin/EventWatch','bin/VectorSearch','bin/LanQR'}
     actual={str(p.relative_to(runtime)) for p in runtime.rglob('*') if p.is_file()}
     if actual!=expected:raise ValueError('Unexpected or missing runtime files: '+str(sorted(actual^expected)))
     target=output/f'shiyue-{ver}-macos-arm64.zip'

@@ -21,6 +21,7 @@ runtime.json
 *.p12
 *.pfx
 *.pem
+!android/res/raw/shiyue_mac.pem
 /agent-kit/验证结果.json
 # Generated applications, packages and tool caches
 *.app/

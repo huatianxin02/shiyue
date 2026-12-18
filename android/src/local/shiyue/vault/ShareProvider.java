@@ -23,7 +23,7 @@ import java.util.List;
  */
 public final class ShareProvider extends ContentProvider {
 
-    static final String AUTHORITY = "local.shiyue.vault.share";
+    static final String AUTHORITY = "local.shiyue.vault.tablet.share";
 
     static Uri uriFor(Pack.Record record) {
         return new Uri.Builder()
@@ -32,6 +32,11 @@ public final class ShareProvider extends ContentProvider {
                 .appendPath(record.sha)
                 .appendPath(record.name)
                 .build();
+    }
+
+    static Uri remoteUri(File file, String name) {
+        return new Uri.Builder().scheme("content").authority(AUTHORITY)
+                .appendPath("computer").appendPath(file.getName()).appendPath(name).build();
     }
 
     /** A phone-fitted copy of an HTML page, written to the cache before sharing. */
@@ -51,6 +56,7 @@ public final class ShareProvider extends ContentProvider {
 
     @Override
     public boolean onCreate() {
+        RemoteFiles.prune(getContext());
         return true;
     }
 
@@ -88,6 +94,7 @@ public final class ShareProvider extends ContentProvider {
 
     @Override
     public ParcelFileDescriptor openFile(Uri uri, String mode) throws FileNotFoundException {
+        if (!"r".equals(mode)) throw new FileNotFoundException("该文件只支持读取");
         File file = resolve(uri.getPathSegments());
         if (file == null || !file.isFile()) throw new FileNotFoundException("文件不存在");
         return ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY);
@@ -98,12 +105,17 @@ public final class ShareProvider extends ContentProvider {
      * crafted URI cannot walk out of either directory.
      */
     private File resolve(List<String> segments) {
-        if (segments.isEmpty()) return null;
-        if (segments.size() >= 2 && "prepared".equals(segments.get(0))) {
+        if (segments.size() == 3 && "computer".equals(segments.get(0))) {
+            if (!RemoteFiles.validName(segments.get(2))) return null;
+            File file = RemoteFiles.resolve(getContext(), segments.get(1));
+            return RemoteFiles.shareable(file) ? file : null;
+        }
+        if (segments.size() == 3 && "prepared".equals(segments.get(0))) {
             String sha = segments.get(1);
             if (!sha.matches("[0-9a-f]{64}")) return null;
             return preparedFile(getContext(), sha);
         }
+        if (segments.size() != 2) return null;
         String sha = segments.get(0);
         if (!sha.matches("[0-9a-f]{64}")) return null;
         return Library.objectFile(getContext(), sha);

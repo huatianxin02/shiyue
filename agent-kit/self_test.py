@@ -41,7 +41,7 @@ def run_self_test(app):
             process.communicate()
             raise ValueError('自检超过三分钟，已停止隔离测试进程并清理临时库')
     # Test errors are bounded and contain only generated sample data.
-    return {'ok': process.returncode == 0, 'kit_version': '1.3.0', 'app': str(app),
+    return {'ok': process.returncode == 0, 'kit_version': '1.4.0', 'app': str(app),
             'verified_files': len(checked), 'app_signature_verified': True,
             'library': 'temporary, created by tests and removed on completion', 'live_library_accessed': False,
             'log': (stdout + stderr)[-20000:]}

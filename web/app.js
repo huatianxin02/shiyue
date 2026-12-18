@@ -2,10 +2,12 @@
 const $=s=>document.querySelector(s), $$=s=>[...document.querySelectorAll(s)];
 const token=$('meta[name="vault-token"]').content;
 const state={view:'all',source:'',collection:'',includeChildren:true,tag:'',after:'',before:'',q:'',offset:0,files:[],total:0,selected:new Set(),status:null,detail:null,seq:0,busy:false,layout:'list',sort:'added',camera:'',month:''};
-const names={all:'全部资料',document:'文档',image:'图片',video:'视频',starred:'我的收藏'};
-const jobNames={rebuild_knowledge:'重建检索索引',repository_backup:'增量备份',backup:'备份资料库',ocr:'本地文字识别',import:'导入与索引',export:'导出完整资料包',mount:'校验并挂载资料包',verify:'检查内容完整性',refresh:'更新预览与索引'};
+const names={shelf:'我的书架',all:'全部资料',document:'文档',image:'图片',video:'视频',starred:'我的收藏'};
+const jobNames={rebuild_knowledge:'重建检索索引',compact_db:'数据库压缩瘦身',embed_passages:'本地语义向量索引',repository_backup:'增量备份',backup:'备份资料库',ocr:'本地文字识别',import:'导入与索引',export:'导出完整资料包',mount:'校验并挂载资料包',verify:'检查内容完整性',refresh:'更新预览与索引'};
 const jobStates={queued:'排队中',running:'进行中',done:'已完成',failed:'失败',partial:'部分完成',cancelled:'已取消'};
 const iconPaths={
+ shelf:'M3 4h3v15H3z M9 4h3v15H9z M15 6l3-1 4 13-3 1z M2 21h20',
+ lock:'M5 10h14v11H5z M8 10V7a4 4 0 0 1 8 0v3 M12 14v3',
  library:'M4 4h6v16H4z M14 4h6v16h-6z M7 8h0 M17 8h0',
  document:'M14 3H5v18h14V8z M14 3v5h5 M8 12h8 M8 16h6',
  image:'M3 4h18v16H3z M3 16l5-5 5 5 3-3 5 5 M16 8h0',
@@ -333,13 +335,13 @@ function mediaURL(f,route='thumbnail'){return `/api/files/${f.id}/${route}?v=${f
 function duration(n){if(n==null)return '';const secs=Math.round(n);return `${Math.floor(secs/60)}:${String(secs%60).padStart(2,'0')}`;}
 function captureDate(value){return value?value.slice(0,19).replace('T',' '):'日期未记录';}
 function fileIcon(f){const ext=f.name.includes('.')?f.name.split('.').pop().toUpperCase().slice(0,5):'FILE';return `<span class="file-icon ${f.kind==='image'?'image':f.kind==='video'?'video':ext==='PDF'?'pdf':''}">${esc(ext)}</span>`;}
-function statusBadge(f){if(!f.available)return '<span class="status offline">原件离线</span>';if(f.integrity==='changed')return '<span class="status warning">内容有变化</span>';if(f.media_error)return `<span class="status warning" title="${esc(f.media_error)}">预览受限</span>`;if(f.warning)return `<span class="status warning" title="${esc(f.warning)}">仅部分索引</span>`;return '<span class="status">已索引</span>';}
+function statusBadge(f){if(f.private_locked)return '<span class="status">原件已加锁</span>';if(!f.available)return '<span class="status offline">原件离线</span>';if(f.integrity==='changed')return '<span class="status warning">内容有变化</span>';if(f.media_error)return `<span class="status warning" title="${esc(f.media_error)}">预览受限</span>`;if(f.warning)return `<span class="status warning" title="${esc(f.warning)}">仅部分索引</span>`;return '<span class="status">已索引</span>';}
 async function refreshStatus(){
  const data=await api('/status');const before=state.status;state.status=data;
  $('#stat-files').innerHTML=`${data.stats.files.toLocaleString()}<small>份</small>`;
  const bytes=size(data.stats.bytes).split(' ');$('#stat-bytes').innerHTML=`${bytes[0]}<small>${bytes[1]}</small>`;
  $('#stat-sources').innerHTML=`${data.sources.length}<small>个</small>`;$('#source-total').textContent=data.sources.length;
- $('#count-all').textContent=data.stats.files;['document','image','video'].forEach(k=>$('#count-'+k).textContent=data.stats.counts[k]||0);$('#count-starred').textContent=data.stats.starred;
+ $('#count-shelf').textContent=data.stats.books||'';$('#count-all').textContent=data.stats.files;['document','image','video'].forEach(k=>$('#count-'+k).textContent=data.stats.counts[k]||0);$('#count-starred').textContent=data.stats.starred;
  const active=data.jobs.filter(j=>['queued','running'].includes(j.state));$('#job-count').textContent=active.length;$('#job-count').hidden=!active.length;
  $('#settings-version').textContent=data.version?`v${data.version}`:'';
  $('#settings-job-count').textContent=active.length;$('#settings-job-count').hidden=!active.length;
@@ -349,7 +351,7 @@ async function refreshStatus(){
  $('#sources').innerHTML=data.sources.length?data.sources.map(s=>`<div class="source-item ${state.source===s.id?'active':''}" data-source="${s.id}" role="button" tabindex="0" title="${esc(s.root)}"><span class="dot ${s.online?'':'offline'}"></span><span class="name">${esc(s.name)}</span><b>${s.count}</b><button class="source-remove" data-remove-source="${s.id}" title="断开这个来源" aria-label="断开来源 ${esc(s.name)}">×</button></div>`).join(''):'<p class="sidebar-hint">添加文件夹或挂载资料包<br>开始建立你的资料库</p>';
  renderCollectionTree();
  updateFilterOptions(data);syncFilters();$('#data-path').textContent=data.data_path;$('#pause-button').textContent=data.paused?'继续任务':'暂停任务';renderJobs();renderSourceTools();renderCollectionTools();
- if(before){const changed=data.stats.files!==before.stats.files || JSON.stringify(data.jobs.map(j=>[j.id,j.state,j.done]))!==JSON.stringify(before.jobs.map(j=>[j.id,j.state,j.done]));if(changed)await loadFiles();}
+ if(before){const changed=data.stats.files!==before.stats.files || data.stats.books!==before.stats.books || JSON.stringify(data.jobs.map(j=>[j.id,j.state,j.done]))!==JSON.stringify(before.jobs.map(j=>[j.id,j.state,j.done]));if(changed)await loadFiles();}
 }
 function renderSourceTools(){const s=state.status?.sources.find(s=>s.id===state.source);$('#source-tools').hidden=!s;if(s){$('#source-info').textContent=`${s.mode==='managed'?'托管复制':s.mode==='read-only'?'只读资料包':'就地索引'} · ${s.online?'来源在线':'来源离线'} · ${s.kind==='pack'?'包内原件已校验':'上次扫描 '+date(s.last_scan)}${s.watch?.last_error?' · '+s.watch.last_error:''}${s.watch?.missing?' · '+s.watch.missing+' 份原件缺失':''}`;$('#watch-label').hidden=s.kind==='pack';$('#source-watch').checked=!!s.watch?.enabled;$('#rescan-button').hidden=s.kind==='pack';$('#relocate-source').hidden=s.kind==='pack';$('#rescan-button').disabled=!s.online;}}
 function renderCollectionTools(){
@@ -360,6 +362,8 @@ function renderCollectionTools(){
    $('#new-subcollection').disabled=(c.depth||1)>=9;
    $('#new-subcollection').title=(c.depth||1)>=9?'已到第 9 级':'在此分类下新建子分类';
    $('#include-child-collections').checked=state.includeChildren;
+   $('#lock-category').hidden=window.shiyueEmbeddedVault!==true;
+   $('#private-project').hidden=window.shiyuePrivateProjects!==true;
    $('#breadcrumb').textContent=collectionLabel(c);
  }
 }
@@ -374,6 +378,7 @@ async function openMoveCollection(){
  showDialog('#move-collection-dialog');
 }
 async function loadFiles(){
+ if(state.view==='shelf'){state.seq++;return window.ReadingDesk.loadShelf();}
  const seq=++state.seq;const q=new URLSearchParams({q:state.q,source:state.source,collection:state.collection,offset:state.offset,sort:state.sort,camera:state.camera,month:state.month,tag:state.tag,after:state.after,before:state.before,include_children:state.includeChildren?'1':'0'});if(['document','image','video'].includes(state.view))q.set('kind',state.view);if(state.view==='starred')q.set('starred','1');
  $('#file-list').setAttribute('aria-busy','true');
  try{
@@ -390,6 +395,7 @@ function updateFilterOptions(data){
  $('#reset-filters').hidden=!(state.camera||state.month);syncFilters();
 }
 function thumbnailHTML(f,cls='row-thumbnail'){
+ if(f.private_locked)return '<span class="file-icon" aria-label="原件已加锁">🔒</span>';
  return f.has_thumbnail?`<img class="${cls}" loading="lazy" decoding="async" src="${mediaURL(f)}" alt="${esc(f.name)}">`:fileIcon(f);
 }
 function renderFiles(){
@@ -400,25 +406,37 @@ function renderFiles(){
  else if(grid){let previousMonth='';list.innerHTML=state.files.map(f=>{
   const month=f.captured_at?f.captured_at.slice(0,7).replace('-',' 年 ')+' 月':'日期未记录';let heading='';
   if(state.sort==='captured'&&month!==previousMonth){heading=`<div class="month-heading">${esc(month)}</div>`;previousMonth=month;}
-  return heading+`<div class="gallery-card ${state.selected.has(f.id)?'selected':''}" data-file="${f.id}" role="button" tabindex="0" aria-label="查看 ${esc(f.name)}"><div class="gallery-image">${thumbnailHTML(f,'gallery-thumb')}<label><input type="checkbox" data-select="${f.id}" ${state.selected.has(f.id)?'checked':''} aria-label="选择 ${esc(f.name)}"></label>${f.starred?'<span class="gallery-star">★</span>':''}${f.kind==='video'?`<span class="video-duration">▷ ${duration(f.duration)||'视频'}</span>`:''}${!f.available?'<span class="gallery-offline">离线预览</span>':''}</div><div class="gallery-copy"><div class="file-name">${highlight(f.name)}</div><p>${esc(f.camera||f.source_name)} <span>${size(f.size)}</span></p><p>${esc(f.captured_at?captureDate(f.captured_at).slice(0,10):'日期未记录')}${f.media_error?' · 预览受限':''}</p>${f.tags.length?`<div class="file-tags">${f.tags.slice(0,2).map(t=>`<span class="tag">${esc(t)}</span>`).join('')}</div>`:''}</div></div>`;
+  return heading+`<div class="gallery-card ${state.selected.has(f.id)?'selected':''}" data-file="${f.id}" role="group" tabindex="-1"><div class="gallery-image">${thumbnailHTML(f,'gallery-thumb')}<label><input type="checkbox" data-select="${f.id}" ${state.selected.has(f.id)?'checked':''} aria-label="选择 ${esc(f.name)}"></label>${f.starred?'<span class="gallery-star">★</span>':''}${f.kind==='video'?`<span class="video-duration">▷ ${duration(f.duration)||'视频'}</span>`:''}${!f.available?'<span class="gallery-offline">离线预览</span>':''}</div><div class="gallery-copy"><button type="button" class="file-name" aria-label="查看 ${esc(f.name)}">${highlight(f.name)}</button><p>${esc(f.camera||f.source_name)} <span>${size(f.size)}</span></p><p>${esc(f.captured_at?captureDate(f.captured_at).slice(0,10):'日期未记录')}${f.media_error?' · 预览受限':''}</p>${f.tags.length?`<div class="file-tags">${f.tags.slice(0,2).map(t=>`<span class="tag">${esc(t)}</span>`).join('')}</div>`:''}</div></div>`;
  }).join('');}
- else list.innerHTML=state.files.map(f=>`<div class="file-row ${state.selected.has(f.id)?'selected':''}" data-file="${f.id}" role="button" tabindex="0" aria-label="查看 ${esc(f.name)}"><label><input type="checkbox" data-select="${f.id}" ${state.selected.has(f.id)?'checked':''} aria-label="选择 ${esc(f.name)}"></label><div class="file-main">${thumbnailHTML(f)}<div class="file-copy"><div class="file-name">${f.starred?'<span class="star">★</span>':''}${highlight(f.name)}</div><div class="file-excerpt">${highlight(f.excerpt||[f.captured_at?captureDate(f.captured_at):'',f.camera,f.width?f.width+' × '+f.height:'',duration(f.duration)].filter(Boolean).join(' · ')||f.warning||'已收好这份资料')}</div>${f.tags.length?`<div class="file-tags">${f.tags.slice(0,3).map(t=>`<span class="tag">${esc(t)}</span>`).join('')}</div>`:''}</div></div><span class="file-source">${esc(f.source_name)}</span><span class="file-size">${size(f.size)}</span>${statusBadge(f)}</div>`).join('');
+ else list.innerHTML=state.files.map(f=>`<div class="file-row ${state.selected.has(f.id)?'selected':''}" data-file="${f.id}" role="group" tabindex="-1"><label><input type="checkbox" data-select="${f.id}" ${state.selected.has(f.id)?'checked':''} aria-label="选择 ${esc(f.name)}"></label><div class="file-main">${thumbnailHTML(f)}<div class="file-copy"><button type="button" class="file-name" aria-label="查看 ${esc(f.name)}">${f.starred?'<span class="star">★</span>':''}${highlight(f.name)}</button><div class="file-excerpt">${highlight(f.excerpt||[f.captured_at?captureDate(f.captured_at):'',f.camera,f.width?f.width+' × '+f.height:'',duration(f.duration)].filter(Boolean).join(' · ')||f.warning||(f.private_locked?'在藏页解锁后预览':'已收好这份资料'))}</div>${f.tags.length?`<div class="file-tags">${f.tags.slice(0,3).map(t=>`<span class="tag">${esc(t)}</span>`).join('')}</div>`:''}</div></div><span class="file-source">${esc(f.source_name)}</span><span class="file-size">${size(f.size)}</span>${statusBadge(f)}</div>`).join('');
  $('#pagination').hidden=state.total<=60;$('#prev-page').disabled=state.offset===0;$('#next-page').disabled=state.offset+60>=state.total;$('#page-number').textContent=`${Math.floor(state.offset/60)+1} / ${Math.max(1,Math.ceil(state.total/60))}`;selectionUI();
 }
 function selectionUI(){
  const count=state.selected.size;$('#selection-bar').hidden=!count;
+ $('#encrypt-selection').hidden=!count||window.shiyueEmbeddedVault!==true;
  $('#selection-count').textContent=`已选择 ${count} 份`;
  for(const [id,label] of [['#export-selection','导出所选'],['#collect-selection','加入分类'],['#remove-selection','移除所选']]){$(id).hidden=!count;$(id).textContent=label;}
  $('#select-all').checked=state.files.length>0&&state.files.every(f=>state.selected.has(f.id));
  $('#select-all').indeterminate=state.files.some(f=>state.selected.has(f.id))&&!$('#select-all').checked;
 }
-async function setView(view,source='',collection=''){state.view=view;state.source=source;state.collection=collection;state.includeChildren=true;state.offset=0;state.tag='';state.after='';state.before='';$('#search-options').textContent='搜索工具';filtersExpanded=['image','video'].includes(view);state.camera='';state.month='';$('#camera-filter').value='';$('#month-filter').value='';state.layout=['image','video'].includes(view)?'grid':'list';state.sort=['image','video'].includes(view)?'captured':'added';state.selected.clear();if(!source&&!collection&&view==='all'){state.q='';$('#search').value='';$('#clear-search').hidden=true;}$$('#navigation button').forEach(b=>{const active=!source&&!collection&&b.dataset.view===view;b.classList.toggle('active',active);if(active)b.setAttribute('aria-current','page');else b.removeAttribute('aria-current');});const s=state.status?.sources.find(s=>s.id===source);const c=state.status?.collections?.find(c=>c.id===collection);const title=c?c.name:s?s.name:names[view];$('#page-title').innerHTML=esc(title);$('#breadcrumb').textContent=c?collectionLabel(c):title;$('#page-subtitle').textContent=c?'自定义分类 · 原件位置不变':s?s.root:view==='starred'?'重要的资料，留在手边。':'本地文件索引，让你和 AI 都能找到原文。';renderSourceTools();renderCollectionTools();await refreshStatus();await loadFiles();}
-function renderJobs(){const jobs=state.status.jobs;$('#jobs-list').innerHTML=jobs.length?jobs.map(j=>{const result=j.result;let detail=`${date(j.created_at)} · ${j.total?j.done+' / '+j.total:'等待处理'}`;if(result){if(j.kind==='refresh')detail=`已更新 ${result.updated} 个对象${result.failure_count?'，需处理 '+result.failure_count+' 项':''}`;if(j.kind==='import')detail=`已处理 ${result.imported} 份资料${result.failure_count?'，失败 '+result.failure_count+' 份':''}`;if(j.kind==='verify')detail=`校验通过 ${result.verified} 个对象 · 原件离线 ${result.missing} 个 · 内容变化 ${result.changed.length} 个`;if(j.kind==='export')detail=`${result.files} 份资料 · ${size(result.bytes)}\n${result.path}`;if(j.kind==='backup')detail=`备份已保存：${result.path}\n${size(result.bytes)} · 外置原件仍需单独备份`;if(j.kind==='rebuild_knowledge')detail=`已重建 ${result.passages} 段索引，保留固定引用`;if(j.kind==='repository_backup')detail=`快照已保存：${result.path}\n新增 ${size(result.added_bytes)} · 复用 ${size(result.reused_bytes)} · ${result.external_objects} 个外部对象未纳入`;if(j.kind==='ocr')detail=`已识别 ${result.pages} 页 · ${result.lines} 行文字`;if(j.kind==='mount')detail=`${result.files} 份资料已校验并挂载`;}return `<div class="job"><div class="job-top"><strong>${jobNames[j.kind]||esc(j.kind)}</strong><span>${jobStates[j.state]}</span></div><div class="job-progress"><progress max="${j.total||1}" value="${j.state==='done'?(j.total||1):j.done}"></progress></div><div class="job-detail">${esc(detail)}</div>${j.error?`<div class="job-error">${esc(j.error)}</div>`:''}${['failed','partial'].includes(j.state)?`<button class="text-button" data-retry="${j.id}">重试任务</button>`:''}${j.kind==='export'&&j.state==='done'?'<button class="text-button" data-open-exports>打开导出目录 ↗</button>':''}<button class="text-button danger" data-delete-job="${j.id}">${['queued','running'].includes(j.state)?'取消并删除':'删除'}</button></div></div>`;}).join(''):'<div class="empty"><h3>一切就绪</h3><p>导入、导出与校验任务会显示在这里。</p></div>';}
+async function setView(view,source='',collection=''){state.view=view;
+ $('#bookshelf').hidden=view!=='shelf';$('.library-panel').hidden=view==='shelf';
+ if(view!=='shelf')window.ReadingDesk?.clearShelf();
+ state.source=source;state.collection=collection;state.includeChildren=true;state.offset=0;state.tag='';state.after='';state.before='';$('#search-options').textContent='搜索工具';filtersExpanded=['image','video'].includes(view);state.camera='';state.month='';$('#camera-filter').value='';$('#month-filter').value='';state.layout=['image','video'].includes(view)?'grid':'list';state.sort=['image','video'].includes(view)?'captured':'added';state.selected.clear();if(!source&&!collection&&view==='all'){state.q='';$('#search').value='';$('#clear-search').hidden=true;}$$('#navigation button').forEach(b=>{const active=!source&&!collection&&b.dataset.view===view;b.classList.toggle('active',active);if(active)b.setAttribute('aria-current','page');else b.removeAttribute('aria-current');});const s=state.status?.sources.find(s=>s.id===source);const c=state.status?.collections?.find(c=>c.id===collection);const title=c?c.name:s?s.name:names[view];$('#page-title').innerHTML=esc(title);$('#breadcrumb').textContent=c?collectionLabel(c):title;$('#page-subtitle').textContent=c?'自定义分类 · 原件位置不变':s?s.root:view==='shelf'?'已入库的 EPUB · 点封面接着读':view==='starred'?'重要的资料，留在手边。':'本地文件索引，让你和 AI 都能找到原文。';renderSourceTools();renderCollectionTools();await refreshStatus();await loadFiles();}
+function renderJobs(){const jobs=state.status.jobs;$('#jobs-list').innerHTML=jobs.length?jobs.map(j=>{const result=j.result;let detail=`${date(j.created_at)} · ${j.total?j.done+' / '+j.total:'等待处理'}`;if(result){if(j.kind==='refresh')detail=`已更新 ${result.updated} 个对象${result.deferred_offline?'，暂缓 '+result.deferred_offline+' 个离线原件':''}${result.failure_count?'，需处理 '+result.failure_count+' 项':''}`;if(j.kind==='import')detail=`已处理 ${result.imported} 份资料${result.failure_count?'，失败 '+result.failure_count+' 份':''}`;if(j.kind==='verify')detail=`校验通过 ${result.verified} 个对象 · 原件离线 ${result.missing} 个 · 内容变化 ${result.changed.length} 个`;if(j.kind==='export')detail=`${result.files} 份资料 · ${size(result.bytes)}\n${result.path}`;if(j.kind==='backup')detail=`备份已保存：${result.path}\n${size(result.bytes)} · 外置原件仍需单独备份`;if(j.kind==='rebuild_knowledge')detail=`已重建 ${result.passages} 段索引，保留固定引用`;if(j.kind==='compact_db')detail=`数据库已压缩：${size(result.bytes_before)} → ${size(result.bytes_after)}（释放 ${size(result.saved_bytes)}）`;if(j.kind==='embed_passages')detail=`已构建 ${result.embedded} 段向量（${result.model_key} · ${result.dim} 维）`;if(j.kind==='repository_backup')detail=`快照已保存：${result.path}\n新增 ${size(result.added_bytes)} · 复用 ${size(result.reused_bytes)} · ${result.external_objects} 个外部对象未纳入`;if(j.kind==='ocr')detail=`已识别 ${result.pages} 页 · ${result.lines} 行文字`;if(j.kind==='mount')detail=`${result.files} 份资料已校验并挂载`;}return `<div class="job"><div class="job-top"><strong>${jobNames[j.kind]||esc(j.kind)}</strong><span>${jobStates[j.state]}</span></div><div class="job-progress"><progress max="${j.total||1}" value="${j.state==='done'?(j.total||1):j.done}"></progress></div><div class="job-detail">${esc(detail)}</div>${j.error?`<div class="job-error">${esc(j.error)}</div>`:''}${['failed','partial'].includes(j.state)?`<button class="text-button" data-retry="${j.id}">重试任务</button>`:''}${j.kind==='export'&&j.state==='done'?'<button class="text-button" data-open-exports>打开导出目录 ↗</button>':''}<button class="text-button danger" data-delete-job="${j.id}">${['queued','running'].includes(j.state)?'取消并删除':'删除'}</button></div></div>`;}).join(''):'<div class="empty"><h3>一切就绪</h3><p>导入、导出与校验任务会显示在这里。</p></div>';}
 async function readOriginal(id){const result=await api('/open',{id});if(result.preview_url){$('#reader-title').textContent=result.name;$('#reader-frame').src=result.preview_url;showDialog('#reader-dialog');}else if(result.opened==='copy')toast('原件已不在原位置，打开的是资料库中保存的副本');}
 async function openDetail(id){
  if(!state.detail)detailFocus=document.activeElement;state.detail=id;const f=await api('/files/'+id);if(state.detail!==id)return;
  $('#detail-scrim').hidden=false;const d=$('#detail');d.hidden=false;const readonly=f.mode==='read-only',isWeb=/\.html?$/i.test(f.name),isSVG=/\.svg$/i.test(f.name);
- const ch=state.q?[...f.chunks].sort((a,b)=>Number(b.text.toLowerCase().includes(state.q.toLowerCase()))-Number(a.text.toLowerCase().includes(state.q.toLowerCase()))):f.chunks;
+ if(f.private_locked){
+   d.innerHTML=`<div class="detail-top"><span>原件已加锁</span><button id="close-detail" aria-label="关闭详情">×</button></div><h2>${esc(f.name)}</h2><p>${esc(f.origin_path)}</p><p>解锁后可以在藏页内预览。文件仍保持加锁，直到你主动解除。</p>${window.shiyueEmbeddedVault===true?'<button id="open-locked" class="primary">在藏页打开</button>':''}`;
+   $('#close-detail').onclick=closeDetail;
+   if($('#open-locked'))$('#open-locked').onclick=()=>encryptInVault([id]);
+   return;
+ }
+ const needle=state.q.trim().toLowerCase(),isEpub=/\.epub$/i.test(f.name);
+ const rank=chunk=>Number(chunk.text.toLowerCase().includes(needle))*2+Number(isEpub && chunk.label.toLowerCase().includes(needle));
+ const ch=needle?[...f.chunks].sort((a,b)=>rank(b)-rank(a)):f.chunks;
  let preview='';
  if(f.kind==='image'&&f.has_thumbnail)preview=`<img class="preview-image" src="${mediaURL(f)}" alt="${esc(f.name)}"><p class="note">本地预览 · 原始分辨率 ${f.width||'—'} × ${f.height||'—'}</p>`;
  if(f.kind==='video'){
@@ -428,18 +446,29 @@ async function openDetail(id){
  if(isWeb&&f.available)preview=`<iframe class="html-preview" title="网页安全阅读" sandbox="" src="${mediaURL(f,'document')}"></iframe><p class="note">安全阅读保留正文与表格；脚本和外部资源已移除。</p>`;
  const metadata=f.kind==='image'||f.kind==='video'?`<dt>拍摄时间</dt><dd>${esc(captureDate(f.captured_at))}${f.captured_source?`<small class="metadata-source">${esc(f.captured_source)}${f.captured_at&&!/[Zz]|[+-]\d{2}:\d{2}$/.test(f.captured_at)?' · 未记录时区':''}</small>`:''}</dd><dt>拍摄设备</dt><dd>${esc([f.make,f.camera].filter(Boolean).join(' · ')||'文件未记录')}</dd><dt>分辨率</dt><dd>${f.width&&f.height?f.width+' × '+f.height:'文件未记录'}</dd>${f.kind==='video'?`<dt>时长</dt><dd>${f.duration!=null?duration(f.duration)+'（'+f.duration+' 秒）':'无法读取'}</dd><dt>视频编码</dt><dd>${esc(f.codec||'未记录')}</dd>`:''}${f.gps_lat!=null&&f.gps_lon!=null?`<dt>GPS</dt><dd>${f.gps_lat.toFixed(5)}, ${f.gps_lon.toFixed(5)} · 仅本地显示</dd>`:''}`:'';
  const chips=(f.collections||[]).length?f.collections.map(c=>`<span class="collection-chip">${esc(collectionName(c.id)||collectionLabel(c))}<button data-leave-collection="${c.id}" title="从「${esc(c.name)}」移除" aria-label="从分类 ${esc(c.name)} 移除">×</button></span>`).join(''):'<span class="collection-none">还没有归入分类</span>';
- d.innerHTML=`<div class="detail-top"><span class="eyebrow">资料详情</span><button id="close-detail" class="icon-button" aria-label="关闭详情">×</button></div>${fileIcon(f)}<h2 id="detail-title">${esc(f.name)}</h2><span class="detail-subtitle">${size(f.size)} · ${esc(f.source_name)} ${readonly?'· 只读':''}</span><div class="detail-actions">${(f.name.toLowerCase().endsWith('.pdf')||f.kind==='image'&&!isSVG)?'<button id="read-inside" class="secondary">应用内阅读</button><button id="ocr-file" class="secondary">识别文字</button>':''}<button id="open-original" class="primary" ${f.available?'':'disabled'}>${isWeb?'阅读网页':isSVG?'查看矢量图':'打开原件'}</button><button id="reveal-original" class="secondary" ${f.available?'':'disabled'}>定位文件</button><button id="star-file" class="secondary" ${readonly?'disabled':''}>${f.starred?'★ 已收藏':'☆ 收藏'}</button></div>${f.origin_missing&&f.available?'<p class="notice">原件已不在原位置，当前使用资料库中保存的副本。建议导出资料包备份。</p>':''}${!f.available?'<p class="notice">原件当前离线。缩略图、元数据与已提取的文字仍可浏览，连接来源后可打开原件。</p>':''}${f.warning?`<p class="notice">${esc(f.warning)}</p>`:''}${f.media_error?`<p class="notice">${esc(f.media_error)}</p>`:''}${f.integrity==='changed'?'<p class="notice">当前文件与入库时的内容不同，请重新扫描来源。</p>':''}${preview}<dl>${metadata}<dt>加入时间</dt><dd>${date(f.added_at)}</dd><dt>保存方式</dt><dd>${f.mode==='managed'?'托管复制':readonly?'只读资料包':'就地索引'}</dd></dl><div class="detail-section detail-collections"><h3>分类</h3><div class="collection-chips">${chips}</div><button id="add-to-collection" class="text-button">＋ 加入分类</button></div><div class="detail-section"><h3>标签</h3><div class="detail-tags"><textarea id="file-tags" rows="2" placeholder="用逗号分隔，例如：旅行，2026，项目资料" ${readonly?'disabled':''}>${esc(f.tags.join('，'))}</textarea><button id="save-tags" class="secondary" ${readonly?'disabled':''}>保存</button></div></div>${ch.length?`<div class="detail-section"><h3>原文片段 <span class="muted">${f.chunks.length} 段</span></h3>${ch.slice(0,30).map(c=>`<div class="chunk"><button class="chunk-label text-button" data-reader-page="${c.page||1}" data-reader-bounds="${esc(JSON.stringify(c.bounds||null))}">${esc(c.label)} · 字符 ${c.offset+1}${f.name.toLowerCase().endsWith('.pdf')||c.ocr?' · 定位原页':''}</button><p>${highlight(c.text)}</p></div>`).join('')}${ch.length>30?'<p class="note">当前显示前 30 段；搜索关键词可优先显示命中段落。</p>':''}</div>`:''}${f.versions.length?`<p class="note">已保留 ${f.versions.length} 次内容变化记录；旧托管对象不会自动删除。</p>`:''}<details class="advanced-info"><summary>文件信息与管理</summary><dl><dt>原始位置</dt><dd>${esc(f.origin_path)}</dd><dt>内容标识</dt><dd><code>${f.sha}</code></dd><dt>最近校验</dt><dd>${date(f.verified_at)} · ${{ok:'一致',unchecked:'未校验',missing:'原件离线',changed:'内容有变化'}[f.integrity]||esc(f.integrity)}</dd></dl>${preferencePanel(f)}<div class="detail-section detail-remove"><h3>移除资料</h3><p class="note">${f.available?(f.origin_missing?'原件已不在原位置，资料库中的这份副本是唯一一份。移入回收站后仍可恢复；永久清理前请先备份。':'移除后这条记录、标签与原文片段会保留在回收站；原始位置的文件不受影响。'):'原件已离线。移除后这条记录、标签与原文片段会保留在回收站，仍可恢复。'}</p><button id="remove-file" class="secondary danger">从资料库移除</button></div></details>`;
+ d.innerHTML=`<div class="detail-top"><span class="eyebrow">资料详情</span><button id="close-detail" class="icon-button" aria-label="关闭详情">×</button></div>${fileIcon(f)}<h2 id="detail-title">${esc(f.name)}</h2><span class="detail-subtitle">${size(f.size)} · ${esc(f.source_name)} ${readonly?'· 只读':''}</span><div class="detail-actions">${window.shiyueEmbeddedVault===true?'<button id="encrypt-detail" class="secondary">藏页 · 原件加锁</button>':''}${window.PaperReader?.supports(f.name)?'<button id="paper-read-indexed" class="primary">书页阅读</button>':''}${(f.name.toLowerCase().endsWith('.pdf')||f.kind==='image'&&!isSVG)?'<button id="read-inside" class="secondary">应用内阅读</button><button id="ocr-file" class="secondary">识别文字</button>':''}<button id="open-original" class="${window.PaperReader?.supports(f.name)?'secondary':'primary'}" ${f.available?'':'disabled'}>${isWeb?'网页简览':isSVG?'查看矢量图':'打开原件'}</button><button id="reveal-original" class="secondary" ${f.available?'':'disabled'}>定位文件</button>${f.origin_missing&&!readonly?'<button id="repair-original" class="secondary">重新定位来源</button>':''}${f.available&&!f.vault_path&&!readonly?'<button id="keep-original" class="secondary">保存此版本的托管副本</button>':''}<button id="star-file" class="secondary" ${readonly?'disabled':''}>${f.starred?'★ 已收藏':'☆ 收藏'}</button></div>${f.origin_missing&&f.available?'<p class="notice">原件已不在原位置，当前使用资料库中保存的副本。建议导出资料包备份。</p>':''}${!f.available?'<p class="notice">原件当前离线。缩略图、元数据与已提取的文字仍可浏览，连接来源后可打开原件。</p>':''}${f.warning?`<p class="notice">${esc(f.warning)}</p>`:''}${f.media_error?`<p class="notice">${esc(f.media_error)}</p>`:''}${f.integrity==='changed'?'<p class="notice">当前文件与入库时的内容不同，请重新扫描来源。</p>':''}${preview}<dl>${metadata}<dt>加入时间</dt><dd>${date(f.added_at)}</dd><dt>保存方式</dt><dd>${f.mode==='managed'?'托管复制':readonly?'只读资料包':'就地索引'}</dd></dl><div class="detail-section detail-collections"><h3>分类</h3><div class="collection-chips">${chips}</div><button id="add-to-collection" class="text-button">＋ 加入分类</button></div><div class="detail-section"><h3>标签</h3><div class="detail-tags"><textarea id="file-tags" rows="2" placeholder="用逗号分隔，例如：旅行，2026，项目资料" ${readonly?'disabled':''}>${esc(f.tags.join('，'))}</textarea><button id="save-tags" class="secondary" ${readonly?'disabled':''}>保存</button></div></div>${ch.length?`<div class="detail-section"><h3>原文片段 <span class="muted">${f.chunks.length} 段</span></h3>${ch.slice(0,30).map(c=>`<div class="chunk"><button class="chunk-label text-button" data-reader-page="${c.page||1}" data-reader-bounds="${esc(JSON.stringify(c.bounds||null))}">${esc(c.label)} · 字符 ${c.offset+1}${f.name.toLowerCase().endsWith('.pdf')||c.ocr?' · 定位原页':/\.epub$/i.test(f.name)?' · 阅读本节':''}</button><p>${highlight(c.text)}</p></div>`).join('')}${ch.length>30?'<p class="note">当前显示前 30 段；搜索关键词可优先显示命中段落。</p>':''}</div>`:''}${f.versions.length?`<p class="note">已保留 ${f.versions.length} 次内容变化记录；旧托管对象不会自动删除。</p>`:''}<details class="advanced-info"><summary>文件信息与管理</summary><dl><dt>原始位置</dt><dd>${esc(f.origin_path)}</dd><dt>内容标识</dt><dd><code>${f.sha}</code></dd><dt>最近校验</dt><dd>${date(f.verified_at)} · ${{ok:'一致',unchecked:'未校验',missing:'原件离线',changed:'内容有变化'}[f.integrity]||esc(f.integrity)}</dd></dl>${preferencePanel(f)}<div class="detail-section detail-remove"><h3>移除资料</h3><p class="note">${f.available?(f.origin_missing?'原件已不在原位置，资料库中的这份副本是唯一一份。移入回收站后仍可恢复；永久清理前请先备份。':'移除后这条记录、标签与原文片段会保留在回收站；原始位置的文件不受影响。'):'原件已离线。移除后这条记录、标签与原文片段会保留在回收站，仍可恢复。'}</p><button id="remove-file" class="secondary danger">从资料库移除</button></div></details>`;
  $('main').inert=true;$('.sidebar').inert=true;if(!d.contains(document.activeElement))$('#close-detail').focus();
+ if($('#paper-read-indexed'))$('#paper-read-indexed').onclick=()=>window.PaperReader.openIndexed(id,f.name);
  if($('#read-inside'))$('#read-inside').onclick=()=>action(()=>openPageReader(id));
  if($('#ocr-file'))$('#ocr-file').onclick=()=>action(async()=>{await api('/ocr',{id,force:f.chunks.some(c=>c.ocr)});toast('已加入本地文字识别任务');showDialog('#tasks-dialog');});
- $$('#detail [data-reader-page]').forEach(b=>b.onclick=()=>{if(f.name.toLowerCase().endsWith('.pdf')||f.kind==='image')action(()=>openPageReader(id,Number(b.dataset.readerPage),JSON.parse(b.dataset.readerBounds)));});
+ $$('#detail [data-reader-page]').forEach((button,index)=>button.onclick=()=>{
+   if(/\.epub$/i.test(f.name))window.PaperReader.openIndexed(id,f.name,{section:ch[index].section,query:state.q,offset:ch[index].offset});
+   else if(f.name.toLowerCase().endsWith('.pdf')||f.kind==='image')action(()=>openPageReader(id,Number(button.dataset.readerPage),JSON.parse(button.dataset.readerBounds)));
+ });
+ if($('#encrypt-detail'))$('#encrypt-detail').onclick=()=>encryptInVault([id]);
  $('#close-detail').onclick=closeDetail;$('#open-original').onclick=()=>action(()=>readOriginal(id));$('#reveal-original').onclick=()=>action(async()=>{const r=await api('/open',{id,reveal:true});if(r.opened==='copy')toast('原件已不在原位置，已定位到资料库中的副本');});
+ if($('#repair-original'))$('#repair-original').onclick=()=>action(async()=>{closeDetail();await setView('all',f.source_id);$('#relocate-source').click();});
+ if($('#keep-original'))$('#keep-original').onclick=()=>action(async()=>{
+   if(!confirm('把本版本保存到拾页对象库？所需空间约 '+bytes(f.size)+'，原件仍保留在原位置。'))return;
+   await api('/file/keep-original',{id,sha:f.sha,confirmed:true});await openDetail(id);await refreshStatus();toast('已保存并校验托管副本');
+ });
  $('#star-file').onclick=()=>action(async()=>{await api('/edit',{id,starred:!f.starred});await openDetail(id);await refreshStatus();await loadFiles();});
  $('#remove-file').onclick=()=>action(()=>removeFiles([id],f.name));
  $('#edit-preference').onclick=()=>action(()=>openPreference(f));
  $('#add-to-collection').onclick=()=>openCollectionPicker([id],(f.collections||[]).map(c=>c.id));
  $$('#detail [data-leave-collection]').forEach(b=>b.onclick=()=>action(()=>leaveCollection(b.dataset.leaveCollection,[id])));
  if(typeof attachNoteEditor==='function')attachNoteEditor(id);
+ window.LanReading?.detail(f,d.querySelector('.detail-actions'));
  $('#save-tags').onclick=()=>action(async()=>{await api('/edit',{id,tags:$('#file-tags').value.split(/[,，\n]/).map(s=>s.trim()).filter(Boolean)});toast('标签已保存');await loadFiles();});
  const video=$('#video-player');if(video){video.addEventListener('error',()=>{$('#video-help').textContent='系统无法播放此编码，请用“打开原件”交给外部播放器。';});const src=video.querySelector('source');src.addEventListener('error',()=>{$('#video-help').textContent='视频读取失败或编码不被支持，请连接来源或使用外部播放器。';});}
 }
@@ -494,8 +523,39 @@ $('#collection-choices').onclick=e=>{const b=e.target.closest('[data-pick-collec
 $('#create-collection').onclick=()=>action(createCollectionFromDialog);
 $('#new-collection-name').onkeydown=e=>{if(e.key==='Enter'){e.preventDefault();action(createCollectionFromDialog);}};
 $('#collection-done').onclick=()=>$('#collection-dialog').close();
+const vaultButton=$('#vault-workspace');
+vaultButton.hidden=window.shiyueEmbeddedVault!==true;
+vaultButton.onclick=()=>window.webkit?.messageHandlers?.native?.postMessage({action:'vault-workspace'});
+function encryptInVault(ids) {
+ if(window.shiyueEmbeddedVault===true&&ids.length) {
+   if(state.detail)closeDetail();
+   window.webkit?.messageHandlers?.native?.postMessage({action:'vault-files',ids});
+ }
+}
+$('#encrypt-selection').onclick=()=>encryptInVault([...state.selected]);
+window.addEventListener('native-vault-return',async event=>{
+ const {pick,completed}=event.detail;
+ for(const id of completed||[])state.selected.delete(id);
+ if(state.detail)closeDetail();
+ state.files=[];state.total=0;renderFiles();
+ await loadFiles();
+ if(pick){
+   if(state.detail)closeDetail();
+   toast('勾选文件，然后点「藏页 · 原件加锁」');
+   ($('#file-list input[data-select]')||$('#search')).focus();
+ }else if(!state.detail){
+   (state.selected.size?$('#encrypt-selection'):vaultButton).focus();
+ }
+});
 $('#collect-selection').onclick=()=>{const ids=[...state.selected];if(ids.length)openCollectionPicker(ids);};
 $('#rename-collection').onclick=()=>action(renameCollection);
+$('#lock-category').onclick=()=>{if(state.collection)window.webkit?.messageHandlers?.native?.postMessage({action:'vault-category',collection:state.collection});};
+$('#private-project').onclick=()=>{
+  const selected=state.status?.collections?.find(item=>item.id===state.collection);
+  if(selected&&window.shiyuePrivateProjects===true){
+    window.webkit?.messageHandlers?.native?.postMessage({action:'private-project',collection:selected.id,label:selected.name});
+  }
+};
 $('#delete-collection-button').onclick=()=>action(deleteCollection);
 $('#rename-cancel').onclick=()=>$('#rename-dialog').close();
 $('#rename-save').onclick=()=>action(async()=>{
@@ -535,7 +595,7 @@ document.addEventListener('keydown',e=>{
   }
   return;
  }
- if((e.metaKey||e.ctrlKey)&&e.key.toLowerCase()==='k'){e.preventDefault();$('#search').focus();}
+ if((e.metaKey||e.ctrlKey)&&e.key.toLowerCase()==='k'){e.preventDefault();$(state.view==='shelf'?'#shelf-search':'#search').focus();}
 });
 async function boot(){try{await refreshStatus();await loadFiles();if(location.hash==='#settings')showSettings();}catch(e){toast('连接本地资料库失败：'+e.message,true);$('#footer-status').textContent='服务连接失败';}}
 applyFold('collections');applyFold('sources');

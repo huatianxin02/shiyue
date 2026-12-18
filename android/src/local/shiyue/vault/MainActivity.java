@@ -4,6 +4,11 @@ import android.app.Activity;
 import android.app.AlertDialog;
 import android.content.ActivityNotFoundException;
 import android.content.Intent;
+import android.content.res.Configuration;
+import android.os.Build;
+import android.view.WindowInsets;
+import android.widget.ScrollView;
+import android.widget.ImageView;
 import android.database.Cursor;
 import android.graphics.Typeface;
 import android.net.Uri;
@@ -38,18 +43,19 @@ import java.util.Date;
 import java.util.List;
 import java.util.Locale;
 
-/**
- * The phone side of 拾页: bring in a pack the Mac app exported, read it, file it.
- *
- * There is no network permission in the manifest, so "your files never leave the
- * phone" is a property of the build rather than a promise in a settings screen.
- */
+/** 本机资料库与已配对电脑资料的入口。 */
 public final class MainActivity extends Activity implements FileAdapter.Listener {
 
     private static final int REQ_IMPORT = 101;
     private static final int REQ_EXPORT = 102;
+    private static final int REQ_DOCUMENT = 103;
+    private boolean wide;
+    private TextView sectionTitle;
 
     private Library library;
+    private volatile int shareProbe;
+    private boolean allowComputerUpload;
+    private Thread shareWorker;
     private final Set<String> selectedIds=new HashSet<String>();
     private ActionMode selectionMode;
     private List<String> exportIds=new ArrayList<String>();
@@ -57,7 +63,9 @@ public final class MainActivity extends Activity implements FileAdapter.Listener
     private FileAdapter adapter;
 
     private TextView subtitle;
-    private TextView empty;
+    private LinearLayout empty;
+    private TextView emptyTitle;
+    private TextView emptyAction;
     private TextView importButton;
     private LinearLayout kindRow;
     private LinearLayout shelfRow;
@@ -78,10 +86,59 @@ public final class MainActivity extends Activity implements FileAdapter.Listener
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         library = new Library(this);
-        if(savedInstanceState!=null){ArrayList<String> pending=savedInstanceState.getStringArrayList("exportIds");if(pending!=null)exportIds=pending;}
+        if (savedInstanceState != null) {
+            ArrayList<String> pending = savedInstanceState.getStringArrayList("exportIds");
+            if (pending != null) exportIds = pending;
+            kindFilter = savedInstanceState.getString("kind", "");
+            shelfFilter = savedInstanceState.getLong("shelf");
+            searchText = savedInstanceState.getString("query", "");
+        }
+        wide = useRail(getResources().getConfiguration());
         setContentView(buildUi());
         refresh();
-        openFromIntent(getIntent());
+        if (savedInstanceState == null) {
+            openFromIntent(getIntent());
+        } else {
+            restoreListPosition(savedInstanceState.getInt("first"), savedInstanceState.getInt("offset"));
+            ArrayList<String> ids = savedInstanceState.getStringArrayList("selection");
+            if (ids != null && !ids.isEmpty()) {
+                selectedIds.addAll(ids);
+                startSelectionMode();
+                updateSelection();
+            }
+        }
+    }
+
+    @Override protected void onResume() {
+        super.onResume();
+        final int probe=++shareProbe;
+        final MacClient computer=new MacClient(getApplicationContext());
+        allowComputerUpload=false;
+        if(!computer.paired())return;
+        shareWorker=new Thread(new Runnable(){public void run(){
+            try {
+                final boolean upload=computer.list("","","",0).canUpload;
+                runOnUiThread(new Runnable(){public void run(){
+                    if(shareProbe!=probe || isDestroyed())return;
+                    allowComputerUpload=upload;
+                    if(selectionMode!=null)selectionMode.invalidate();
+                }});
+                OfflineStore offline=OfflineStore.get(getApplicationContext());
+                if(shareProbe==probe && !offline.selected().isEmpty()) offline.sync(computer,new Pack.Progress(){
+                    public boolean cancelled(){return shareProbe!=probe || Thread.currentThread().isInterrupted();}
+                    public void step(int done,int total,String label){}
+                });
+            } catch(Exception e) {
+                if(MacClient.revoked(e))OfflineStore.clear(getApplicationContext());
+            }
+        }},"shiyue-foreground-sync");
+        shareWorker.start();
+    }
+
+    @Override protected void onPause(){
+        ++shareProbe;
+        if(shareWorker!=null) shareWorker.interrupt();
+        super.onPause();
     }
 
     @Override
@@ -97,15 +154,58 @@ public final class MainActivity extends Activity implements FileAdapter.Listener
         }
     }
 
+    private boolean useRail(Configuration config) { return config.screenWidthDp >= 740; }
+
+    @Override public void onConfigurationChanged(Configuration config) {
+        super.onConfigurationChanged(config);
+        boolean nextWide = useRail(config);
+        if (nextWide == wide) return;
+        int first = list.getFirstVisiblePosition();
+        int offset = firstOffset();
+        wide = nextWide;
+        setContentView(buildUi());
+        refresh();
+        adapter.setSelection(selectedIds);
+        restoreListPosition(first, offset);
+    }
+
+    private int firstOffset() {
+        View first = list.getChildAt(0);
+        return first == null ? 0 : first.getTop() - list.getPaddingTop();
+    }
+
+    private void restoreListPosition(int first, int offset) {
+        if (first >= 0 && first < adapter.getCount()) list.setSelectionFromTop(first, offset);
+    }
+
     // ------------------------------------------------------------------- UI
 
     private View buildUi() {
+        LinearLayout frame = new LinearLayout(this);
+        frame.setOrientation(LinearLayout.HORIZONTAL);
+        frame.setBackgroundColor(Ui.PAPER);
+        frame.setFocusableInTouchMode(true);
+        if (Build.VERSION.SDK_INT >= 30) {
+            frame.setOnApplyWindowInsetsListener(new View.OnApplyWindowInsetsListener() {
+                @Override public WindowInsets onApplyWindowInsets(View view, WindowInsets insets) {
+                    android.graphics.Insets area = insets.getInsets(WindowInsets.Type.systemBars()
+                            | WindowInsets.Type.displayCutout() | WindowInsets.Type.ime());
+                    view.setPadding(area.left, area.top, area.right, area.bottom);
+                    return insets;
+                }
+            });
+        } else {
+            frame.setFitsSystemWindows(true);
+        }
+        if (wide) {
+            frame.addView(buildRail(), Ui.lp(Ui.dp(this, 208), -1));
+            View divider = new View(this);
+            divider.setBackgroundColor(Ui.LINE);
+            frame.addView(divider, Ui.lp(Ui.dp(this, 1), -1));
+        }
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
-        root.setBackgroundColor(Ui.PAPER);
-        // targetSdk 36 draws edge to edge by default; keep content clear of the bars.
-        root.setFitsSystemWindows(true);
-
+        frame.addView(root, Ui.lp(0, -1, 1f));
         root.addView(buildHeader());
 
         LinearLayout searchBar = new LinearLayout(this);
@@ -130,6 +230,8 @@ public final class MainActivity extends Activity implements FileAdapter.Listener
         search.setTextColor(Ui.INK);
         search.setTextSize(android.util.TypedValue.COMPLEX_UNIT_SP, 14f);
         search.setSingleLine(true);
+        search.setText(searchText);
+        search.setSelection(searchText.length());
         search.setContentDescription("搜索名称或标签");
         search.setBackground(null);
         search.setPadding(0, 0, 0, 0);
@@ -145,37 +247,16 @@ public final class MainActivity extends Activity implements FileAdapter.Listener
         });
 
         clearSearch = Ui.iconButton(this, "close", "清除搜索");
-        clearSearch.setVisibility(View.GONE);
+        clearSearch.setVisibility(searchText.isEmpty() ? View.GONE : View.VISIBLE);
         clearSearch.setOnClickListener(new View.OnClickListener() {
             public void onClick(View v) { search.setText(""); search.requestFocus(); }
         });
         searchBar.addView(clearSearch);
 
-        HorizontalScrollView kindScroll = new HorizontalScrollView(this);
-        kindScroll.setHorizontalScrollBarEnabled(false);
-        kindScroll.setClipToPadding(false);
-        kindScroll.setPadding(Ui.dp(this, 20), 0, Ui.dp(this, 20), 0);
-        LinearLayout.LayoutParams kindParams = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        kindParams.topMargin = Ui.dp(this, 12);
-        root.addView(kindScroll, kindParams);
-        kindRow = new LinearLayout(this);
-        kindRow.setOrientation(LinearLayout.HORIZONTAL);
-        kindScroll.addView(kindRow, new HorizontalScrollView.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
-
-        HorizontalScrollView shelfScroll = new HorizontalScrollView(this);
-        shelfScroll.setHorizontalScrollBarEnabled(false);
-        shelfScroll.setClipToPadding(false);
-        shelfScroll.setPadding(Ui.dp(this, 20), 0, Ui.dp(this, 20), 0);
-        LinearLayout.LayoutParams shelfParams = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        shelfParams.topMargin = Ui.dp(this, 8);
-        root.addView(shelfScroll, shelfParams);
-        shelfRow = new LinearLayout(this);
-        shelfRow.setOrientation(LinearLayout.HORIZONTAL);
-        shelfScroll.addView(shelfRow, new HorizontalScrollView.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        if (!wide) {
+            kindRow = compactFilterRow(root, 12);
+            shelfRow = compactFilterRow(root, 8);
+        }
 
         LinearLayout body = new LinearLayout(this);
         body.setOrientation(LinearLayout.VERTICAL);
@@ -196,20 +277,78 @@ public final class MainActivity extends Activity implements FileAdapter.Listener
         body.addView(list, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
 
-        empty = Ui.text(this, "还没有内容\n\n点右上角「导入」，选择 Mac 导出的资料包", 14f, Ui.MUTED);
+        empty = new LinearLayout(this);
+        empty.setOrientation(LinearLayout.VERTICAL);
         empty.setGravity(Gravity.CENTER);
-        empty.setLineSpacing(Ui.dp(this, 5), 1f);
         empty.setVisibility(View.GONE);
-        empty.setOnClickListener(new View.OnClickListener() {
+        ImageView page = new ImageView(this);
+        page.setBackground(Ui.round(this, Ui.SOFT, 18));
+        page.setImageDrawable(new Ui.LineIcon("document", Ui.TEAL));
+        page.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+        empty.addView(page, Ui.lp(Ui.dp(this, 60), Ui.dp(this, 60)));
+        emptyTitle = Ui.bold(Ui.text(this, "", 19, Ui.INK));
+        empty.addView(emptyTitle, Ui.margins(Ui.lp(-2, -2), this, 0, 14, 0, 6));
+        emptyAction = Ui.text(this, "", 14, Ui.TEAL);
+        emptyAction.setMinHeight(Ui.dp(this, 44));
+        emptyAction.setGravity(Gravity.CENTER);
+        emptyAction.setOnClickListener(new View.OnClickListener() {
             public void onClick(View v) {
-                if (library.counts()[0] == 0) { pickPack(); return; }
-                kindFilter = ""; shelfFilter = 0; searchText = ""; search.setText(""); refresh();
+                if (library.counts()[0] == 0) { chooseImport(); return; }
+                kindFilter = ""; shelfFilter = 0; search.setText(""); refresh();
             }
         });
+        empty.addView(emptyAction);
         body.addView(empty, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
 
-        return root;
+        return frame;
+    }
+
+    private LinearLayout compactFilterRow(LinearLayout container, int topMargin) {
+        HorizontalScrollView scroll = new HorizontalScrollView(this);
+        scroll.setHorizontalScrollBarEnabled(false);
+        scroll.setClipToPadding(false);
+        scroll.setPadding(Ui.dp(this, 20), 0, Ui.dp(this, 20), 0);
+        container.addView(scroll, Ui.margins(Ui.lp(-1, -2), this, 0, topMargin, 0, 0));
+        LinearLayout row = new LinearLayout(this);
+        scroll.addView(row);
+        return row;
+    }
+
+    private View buildRail() {
+        LinearLayout rail = new LinearLayout(this);
+        rail.setOrientation(LinearLayout.VERTICAL);
+        rail.setBackgroundColor(0xFFF0F5F2);
+        LinearLayout brand = new LinearLayout(this);
+        brand.setGravity(Gravity.CENTER_VERTICAL);
+        brand.setPadding(Ui.dp(this, 18), Ui.dp(this, 22), Ui.dp(this, 14), Ui.dp(this, 20));
+        ImageView mark = new ImageView(this);
+        mark.setBackground(Ui.round(this, Ui.TEAL, 9));
+        mark.setImageResource(getApplicationInfo().icon);
+        mark.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+        brand.addView(mark, Ui.lp(Ui.dp(this, 38), Ui.dp(this, 38)));
+        brand.addView(Ui.bold(Ui.text(this, "拾页", 24, Ui.INK)),
+                Ui.margins(Ui.lp(-2, -2), this, 10, 0, 0, 0));
+        rail.addView(brand);
+        ScrollView scroll = new ScrollView(this);
+        scroll.setVerticalScrollBarEnabled(false);
+        rail.addView(scroll, Ui.lp(-1, 0, 1));
+        LinearLayout filters = new LinearLayout(this);
+        filters.setOrientation(LinearLayout.VERTICAL);
+        filters.setPadding(Ui.dp(this, 12), 0, Ui.dp(this, 12), Ui.dp(this, 16));
+        scroll.addView(filters);
+        kindRow = railSection(filters, "文件类型", 0);
+        shelfRow = railSection(filters, "我的分类", 16);
+        return rail;
+    }
+
+    private LinearLayout railSection(LinearLayout rail, String heading, int margin) {
+        TextView label = Ui.bold(Ui.text(this, heading, 12, Ui.MUTED));
+        rail.addView(label, Ui.margins(Ui.lp(-2, -2), this, 8, margin, 0, 6));
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.VERTICAL);
+        rail.addView(row, Ui.lp(-1, -2));
+        return row;
     }
 
     private View buildHeader() {
@@ -223,7 +362,10 @@ public final class MainActivity extends Activity implements FileAdapter.Listener
         header.addView(titles, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
 
         TextView title = Ui.bold(Ui.text(this, "拾页", 25f, Ui.INK));
-        title.setLetterSpacing(0.06f);
+        sectionTitle = title;
+        title.setSingleLine();
+        title.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        title.setLetterSpacing(wide ? 0f : 0.06f);
         titles.addView(title);
 
         subtitle = Ui.text(this, "", 11.5f, Ui.MUTED);
@@ -232,15 +374,27 @@ public final class MainActivity extends Activity implements FileAdapter.Listener
         subtitleParams.topMargin = Ui.dp(this, 2);
         titles.addView(subtitle, subtitleParams);
 
+        TextView computer = Ui.bold(Ui.text(this, "电脑资料", 13.5f, Ui.TEAL));
+        computer.setMinHeight(Ui.dp(this, 44));
+        computer.setGravity(Gravity.CENTER);
+        computer.setPadding(Ui.dp(this, 12), 0, Ui.dp(this, 12), 0);
+        computer.setBackground(Ui.round(this, Ui.SOFT, 8));
+        computer.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) {
+                startActivity(new Intent(MainActivity.this, ComputerActivity.class));
+            }
+        });
+        header.addView(computer, Ui.margins(Ui.lp(-2, -2), this, 0, 0, 8, 0));
+
         importButton = Ui.text(this, "导入", 13.5f, 0xFFFFFFFF);
         importButton.setTypeface(Typeface.DEFAULT_BOLD);
         importButton.setGravity(Gravity.CENTER);
         importButton.setPadding(Ui.dp(this, 18), Ui.dp(this, 9), Ui.dp(this, 18), Ui.dp(this, 9));
         importButton.setBackground(Ui.round(this, Ui.TEAL, 8));
         importButton.setMinHeight(Ui.dp(this, 44));
-        importButton.setContentDescription("导入资料包");
+        importButton.setContentDescription("导入");
         importButton.setOnClickListener(new View.OnClickListener() {
-            public void onClick(View v) { pickPack(); }
+            public void onClick(View v) { chooseImport(); }
         });
         header.addView(importButton);
 
@@ -282,21 +436,31 @@ public final class MainActivity extends Activity implements FileAdapter.Listener
 
         int[] counts = library.counts();
         long bytes = library.usedBytes();
-        int shelves = library.shelves().size();
-        subtitle.setText(counts[0] + " 个文件 · " + FileAdapter.readableSize(bytes)
-                + (shelves > 0 ? " · " + shelves + " 个分类" : ""));
+        List<Library.Shelf> shelves = library.shelves();
+        boolean filtered = !kindFilter.isEmpty() || shelfFilter != 0 || !searchText.trim().isEmpty();
+        if (wide) {
+            String heading = kindFilter.isEmpty() ? "全部资料" : FileAdapter.kindLabel(kindFilter);
+            for (Library.Shelf shelf : shelves) if (shelf.id == shelfFilter) heading = shelf.name;
+            if (!searchText.trim().isEmpty()) heading = "搜索结果";
+            sectionTitle.setText(heading);
+        }
+        subtitle.setText(filtered ? rows.size() + " 个匹配文件"
+                : counts[0] + " 个文件 · " + FileAdapter.readableSize(bytes)
+                + (shelves.isEmpty() ? "" : " · " + shelves.size() + " 个分类"));
 
         boolean blank = rows.isEmpty();
         empty.setVisibility(blank ? View.VISIBLE : View.GONE);
         list.setVisibility(blank ? View.GONE : View.VISIBLE);
         if (blank && counts[0] > 0) {
-            empty.setText("没有符合条件的资料\n\n点击清除搜索与筛选");
+            emptyTitle.setText("没有符合条件的资料");
+            emptyAction.setText("清除搜索与筛选");
         } else if (blank) {
-            empty.setText("还没有内容\n\n点右上角「导入」，选择 Mac 导出的资料包");
+            emptyTitle.setText("资料库为空");
+            emptyAction.setText("导入文件或拾页资料包");
         }
 
         renderKindChips(counts);
-        renderShelfChips();
+        renderShelfChips(shelves);
     }
 
     private void renderKindChips(int[] counts) {
@@ -321,7 +485,7 @@ public final class MainActivity extends Activity implements FileAdapter.Listener
         }
     }
 
-    private void renderShelfChips() {
+    private void renderShelfChips(List<Library.Shelf> shelves) {
         shelfRow.removeAllViews();
         addChip(shelfRow, "全部分类", shelfFilter == 0, new View.OnClickListener() {
             public void onClick(View v) {
@@ -329,7 +493,7 @@ public final class MainActivity extends Activity implements FileAdapter.Listener
                 refresh();
             }
         });
-        for (final Library.Shelf shelf : library.shelves()) {
+        for (final Library.Shelf shelf : shelves) {
             TextView chip = addChip(shelfRow, shelf.name + " " + shelf.count, shelfFilter == shelf.id,
                     new View.OnClickListener() {
                         public void onClick(View v) {
@@ -354,7 +518,17 @@ public final class MainActivity extends Activity implements FileAdapter.Listener
         TextView chip = Ui.chip(this, label, selected, Ui.TEAL, 0xFFFFFFFF, Ui.INK, Ui.MUTED);
         LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        params.rightMargin = Ui.dp(this, 8);
+        if (wide) {
+            params.width = ViewGroup.LayoutParams.MATCH_PARENT;
+            params.bottomMargin = Ui.dp(this, 3);
+            chip.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
+            chip.setEllipsize(android.text.TextUtils.TruncateAt.END);
+            chip.setTextColor(selected ? Ui.TEAL : Ui.INK);
+            chip.setBackground(Ui.round(this, selected ? 0xFFD8E9E2 : android.graphics.Color.TRANSPARENT, 8));
+            chip.setTypeface(selected ? Typeface.DEFAULT_BOLD : Typeface.DEFAULT);
+        } else {
+            params.rightMargin = Ui.dp(this, 8);
+        }
         chip.setLayoutParams(params);
         chip.setOnClickListener(click);
         row.addView(chip);
@@ -373,7 +547,10 @@ public final class MainActivity extends Activity implements FileAdapter.Listener
 
     public void onActions(final Pack.Record record) {
         if(selectionMode!=null){toggleSelection(record.id);return;}
-        String[] actions = {"打开方式…", "加入分类…", "新建分类并加入…", record.starred!=0?"取消收藏":"收藏", "编辑标签…", "选择多份…", "从资料库移除"};
+        List<String> choices = new ArrayList<>(java.util.Arrays.asList("打开方式…", "加入分类…", "新建分类并加入…",
+                record.starred!=0?"取消收藏":"收藏", "编辑标签…", "选择多份…", "从资料库移除"));
+        if (allowComputerUpload) choices.add("上传到电脑");
+        String[] actions=choices.toArray(new String[0]);
         new AlertDialog.Builder(this)
                 .setTitle(record.name)
                 .setItems(actions, new android.content.DialogInterface.OnClickListener() {
@@ -384,6 +561,8 @@ public final class MainActivity extends Activity implements FileAdapter.Listener
                         else if(which==3){library.edit(record.id,null,record.starred==0);refresh();}
                         else if(which==4)editTags(record);
                         else if(which==5)beginSelection(record.id);
+                        else if(which==7)ComputerUpload.start(MainActivity.this,
+                                java.util.Collections.singletonList(ShareProvider.uriFor(record)),null);
                         else confirmRemove(record);
                     }
                 })
@@ -396,14 +575,22 @@ public final class MainActivity extends Activity implements FileAdapter.Listener
             String[] parts=input.getText().toString().split("[,，\\n]");
             if(parts.length>50){toast("最多 50 个标签");return;}
             java.util.LinkedHashSet<String> tags=new java.util.LinkedHashSet<String>();
-            for(String part:parts){part=part.trim();if(part.length()>80){toast("单个标签最多 80 个字");return;}if(!part.isEmpty())tags.add(part);}
+            for(String part:parts){part=part.trim();if(Pack.characterCount(part)>80){toast("单个标签最多 80 个字");return;}if(!part.isEmpty())tags.add(part);}
             library.edit(record.id,String.join("\u0001",tags),null);refresh();
         }}).show();
     }
     private void beginSelection(String id){
+        startSelectionMode();
+        toggleSelection(id);
+    }
+
+    private void startSelectionMode() {
         selectionMode=startActionMode(new ActionMode.Callback(){
-            public boolean onCreateActionMode(ActionMode mode,Menu menu){menu.add(0,1,0,"加入分类");menu.add(0,2,1,"导出所选");menu.add(0,3,2,"收藏");return true;}
-            public boolean onPrepareActionMode(ActionMode mode,Menu menu){return false;}
+            public boolean onCreateActionMode(ActionMode mode,Menu menu){menu.add(0,1,0,"加入分类");menu.add(0,2,1,"导出所选");menu.add(0,3,2,"收藏");menu.add(0,4,3,"上传到电脑").setVisible(allowComputerUpload);return true;}
+            public boolean onPrepareActionMode(ActionMode mode,Menu menu){
+                menu.findItem(4).setVisible(allowComputerUpload);
+                return true;
+            }
             public void onDestroyActionMode(ActionMode mode){selectionMode=null;selectedIds.clear();adapter.setSelection(selectedIds);}
             public boolean onActionItemClicked(final ActionMode mode,MenuItem item){
                 if(selectedIds.isEmpty()){toast("请先选择资料");return true;}
@@ -414,14 +601,38 @@ public final class MainActivity extends Activity implements FileAdapter.Listener
                     String[] names=new String[shelves.size()];for(int i=0;i<names.length;i++)names[i]=shelves.get(i).name;
                     new AlertDialog.Builder(MainActivity.this).setTitle("将所选资料加入分类").setItems(names,new android.content.DialogInterface.OnClickListener(){public void onClick(android.content.DialogInterface d,int index){library.assign(shelves.get(index).id,ids);mode.finish();refresh();}}).show();
                 }else if(item.getItemId()==2){exportPack(ids);}
+                else if(item.getItemId()==4){
+                    List<Uri> uris=new ArrayList<>();
+                    for(String id:ids){
+                        Pack.Record selected=library.get(id);
+                        if(selected!=null)uris.add(ShareProvider.uriFor(selected));
+                    }
+                    mode.finish();
+                    ComputerUpload.start(MainActivity.this,uris,null);
+                }
                 else {for(String fid:ids)library.edit(fid,null,true);mode.finish();refresh();}
                 return true;
             }
         });
-        toggleSelection(id);
     }
-    private void toggleSelection(String id){if(!selectedIds.add(id))selectedIds.remove(id);adapter.setSelection(selectedIds);if(selectionMode!=null)selectionMode.setTitle("已选择 "+selectedIds.size()+" 份");}
-    @Override protected void onSaveInstanceState(Bundle state){super.onSaveInstanceState(state);state.putStringArrayList("exportIds",new ArrayList<String>(exportIds));}
+    private void toggleSelection(String id) {
+        if (!selectedIds.add(id)) selectedIds.remove(id);
+        updateSelection();
+    }
+    private void updateSelection() {
+        adapter.setSelection(selectedIds);
+        if (selectionMode != null) selectionMode.setTitle("已选择 " + selectedIds.size() + " 份");
+    }
+    @Override protected void onSaveInstanceState(Bundle state) {
+        super.onSaveInstanceState(state);
+        state.putStringArrayList("exportIds", new ArrayList<String>(exportIds));
+        state.putStringArrayList("selection", new ArrayList<String>(selectedIds));
+        state.putString("kind", kindFilter);
+        state.putLong("shelf", shelfFilter);
+        state.putString("query", searchText);
+        state.putInt("first", list.getFirstVisiblePosition());
+        state.putInt("offset", firstOffset());
+    }
 
     private void pickShelves(final Pack.Record record) {
         final List<Library.Shelf> shelves = library.shelves();
@@ -546,7 +757,7 @@ public final class MainActivity extends Activity implements FileAdapter.Listener
     private void confirmRemove(final Pack.Record record) {
         new AlertDialog.Builder(this)
                 .setTitle("从资料库移除？")
-                .setMessage("「" + record.name + "」会移入手机回收站，内容和分类可以恢复。Mac 上的原件不受影响。")
+                .setMessage("「" + record.name + "」会移入本机回收站，内容和分类可以恢复。Mac 上的原件不受影响。")
                 .setPositiveButton("移除", new android.content.DialogInterface.OnClickListener() {
                     public void onClick(android.content.DialogInterface dialog, int which) {
                         List<String> ids = new ArrayList<String>();
@@ -574,7 +785,7 @@ public final class MainActivity extends Activity implements FileAdapter.Listener
     private void confirmClear() {
         new AlertDialog.Builder(this)
                 .setTitle("全部移入回收站？")
-                .setMessage("全部资料会移入手机回收站，分类保留。之后可恢复；永久清理需要单独确认。")
+                .setMessage("全部资料会移入本机回收站，分类保留。之后可恢复；永久清理需要单独确认。")
                 .setPositiveButton("移入回收站", new android.content.DialogInterface.OnClickListener() {
                     public void onClick(android.content.DialogInterface dialog, int which) {
                         library.clearAll();
@@ -595,30 +806,41 @@ public final class MainActivity extends Activity implements FileAdapter.Listener
         } catch (Exception ignored) {
         }
         new AlertDialog.Builder(this)
-                .setTitle("拾页 · 手机阅读")
+                .setTitle("拾页资料库")
                 .setMessage("版本 " + version + "\n\n"
-                        + "导入 Mac 端导出的 .vaultpack 资料包，在手机上进行阅读与分类；"
-                        + "也可以把手机上的分类重新打包带回电脑。\n\n"
-                        + "应用没有联网权限，所有内容只保存在这台手机上。")
+                        + "从本机导入文件或打开 Mac 导出的 .vaultpack 资料包，在设备上阅读与分类。"
+                        + "可以把本地资料与分类导出为资料包，带回电脑。\n\n"
+                        + "打开「电脑资料」，可在局域网内连接已配对的电脑，搜索资料并下载临时副本阅读。")
                 .setPositiveButton("知道了", null)
                 .show();
     }
 
     // --------------------------------------------------------------- import
 
-    private void pickPack() {
+    private void chooseImport() {
+        new AlertDialog.Builder(this).setTitle("导入")
+                .setItems(new String[]{"从本机导入文件", "导入拾页资料包"},
+                        new android.content.DialogInterface.OnClickListener() {
+                            public void onClick(android.content.DialogInterface dialog, int which) {
+                                pickDocument(which == 0 ? REQ_DOCUMENT : REQ_IMPORT);
+                            }
+                        })
+                .setNegativeButton("取消", null).show();
+    }
+
+    private void pickDocument(int request) {
         Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
         intent.addCategory(Intent.CATEGORY_OPENABLE);
         intent.setType("*/*");
         try {
-            startActivityForResult(intent, REQ_IMPORT);
+            startActivityForResult(intent, request);
         } catch (ActivityNotFoundException e) {
             toast("这台设备没有可用的文件选择器");
         }
     }
 
     private void startImport(final Uri uri) {
-        if(progress!=null&&progress.isShowing()){toast("已有任务运行，请等待完成后再导入");return;}
+        if(progress!=null){toast("已有任务运行，请等待完成后再导入");return;}
         showProgress("导入资料包", true);
         new Thread(new Runnable() {
             public void run() {
@@ -677,7 +899,7 @@ public final class MainActivity extends Activity implements FileAdapter.Listener
     }
 
     private void startExport(final Uri uri) {
-        if(progress!=null&&progress.isShowing()){toast("已有任务运行，请等待完成后再导出");return;}
+        if(progress!=null){toast("已有任务运行，请等待完成后再导出");return;}
         showProgress("导出资料包", true);
         new Thread(new Runnable() {
             public void run() {
@@ -711,8 +933,41 @@ public final class MainActivity extends Activity implements FileAdapter.Listener
     protected void onActivityResult(int requestCode, int resultCode, Intent data) {
         super.onActivityResult(requestCode, resultCode, data);
         if (resultCode != RESULT_OK || data == null || data.getData() == null) return;
-        if (requestCode == REQ_IMPORT) startImport(data.getData());
+        if (requestCode == REQ_DOCUMENT) importDocument(data.getData());
+        else if (requestCode == REQ_IMPORT) startImport(data.getData());
         else if (requestCode == REQ_EXPORT) startExport(data.getData());
+    }
+
+    private void importDocument(final Uri uri) {
+        if (progress != null) {
+            toast("请等待当前任务完成");
+            return;
+        }
+        showProgress("导入文件", true);
+        new Thread(new Runnable() {
+            public void run() {
+                try {
+                    final boolean added = LocalImport.importDocument(MainActivity.this, uri, library, progress());
+                    runOnUiThread(new Runnable() {
+                        public void run() {
+                            dismissProgress();
+                            kindFilter = "";
+                            shelfFilter = 0;
+                            search.setText("");
+                            refresh();
+                            toast(added ? "已加入资料库" : "这份资料已在库中");
+                        }
+                    });
+                } catch (final Exception error) {
+                    runOnUiThread(new Runnable() {
+                        public void run() {
+                            dismissProgress();
+                            failure("导入没有完成", error);
+                        }
+                    });
+                }
+            }
+        }).start();
     }
 
     private void copyUri(Uri uri, File target) throws Exception {

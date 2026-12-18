@@ -7,6 +7,7 @@ import android.database.sqlite.SQLiteDatabase;
 
 import java.io.File;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -57,6 +58,11 @@ final class Library implements Pack.Store {
         db.execSQL("CREATE INDEX IF NOT EXISTS files_added ON files(added_at)");
         db.execSQL("CREATE INDEX IF NOT EXISTS membership_shelf ON membership(shelf_id)");
         db.execSQL("CREATE TABLE IF NOT EXISTS trash(id TEXT PRIMARY KEY,sha TEXT NOT NULL,payload TEXT NOT NULL,size INTEGER NOT NULL)");
+        // Old flat membership rows have no path entry and read back as a root-level shelf.
+        db.execSQL("CREATE TABLE IF NOT EXISTS member_paths(file_id TEXT NOT NULL,shelf_id INTEGER NOT NULL,"
+                + "path TEXT NOT NULL,bound_name TEXT NOT NULL,PRIMARY KEY(file_id,shelf_id,path))");
+        db.execSQL("CREATE TRIGGER IF NOT EXISTS remove_member_paths AFTER DELETE ON membership "
+                + "BEGIN DELETE FROM member_paths WHERE file_id=old.file_id AND shelf_id=old.shelf_id; END");
         // Self-healing: an earlier build keyed rows by pack id, so importing two packs
         // that carried the same file left two rows for one blob. Keep the oldest.
         db.execSQL("INSERT OR IGNORE INTO membership SELECT keep.id,m.shelf_id FROM files f JOIN membership m ON m.file_id=f.id JOIN files keep ON keep.rowid=(SELECT MIN(x.rowid) FROM files x WHERE x.sha=f.sha)");
@@ -84,7 +90,10 @@ final class Library implements Pack.Store {
         return query("", 0, "");
     }
 
-    public void put(Pack.Record record) {
+    public void put(Pack.Record record) { merge(record); }
+
+    /** Returns true if this content created an active record. */
+    boolean merge(Pack.Record record) {
         // Two packs can carry the same content under different record ids, because
         // each pack is written by whichever app held the file first. The library is
         // content addressed, so identical bytes are one entry: fold the incoming
@@ -118,11 +127,23 @@ final class Library implements Pack.Store {
         for (String name : record.shelves) {
             long shelf = ensureShelf(name);
             if (shelf <= 0) continue;
-            ContentValues link = new ContentValues();
-            link.put("file_id", id);
-            link.put("shelf_id", shelf);
-            db.insertWithOnConflict("membership", null, link, SQLiteDatabase.CONFLICT_IGNORE);
+            String boundName = shelfName(shelf);
+            // A local root membership and an incoming nested membership can share a leaf.
+            // Materialize the implicit root before adding a second path to that association.
+            if (local != null) {
+                db.execSQL("INSERT OR IGNORE INTO member_paths SELECT m.file_id,m.shelf_id,?,s.name "
+                        + "FROM membership m JOIN shelves s ON s.id=m.shelf_id "
+                        + "WHERE m.file_id=? AND m.shelf_id=? AND NOT EXISTS "
+                        + "(SELECT 1 FROM member_paths p WHERE p.file_id=m.file_id AND p.shelf_id=m.shelf_id)",
+                        new Object[]{Json.write(Collections.singletonList(boundName)), id, shelf});
+            }
+            assign(shelf, Collections.singletonList(id));
+            for (List<String> path : record.pathsFor(name)) {
+                db.execSQL("INSERT OR IGNORE INTO member_paths(file_id,shelf_id,path,bound_name) VALUES(?,?,?,?)",
+                        new Object[]{id, shelf, Json.write(path), boundName});
+            }
         }
+        return !merged;
     }
 
     public void beginImport() { db.beginTransaction(); }
@@ -184,13 +205,8 @@ final class Library implements Pack.Store {
         } finally {
             cursor.close();
         }
-        List<Pack.Record> records = new ArrayList<Pack.Record>(found.values());
-        Map<String, List<String>> shelves = shelvesByFile();
-        for (Pack.Record record : records) {
-            List<String> names = shelves.get(record.id);
-            if (names != null) record.shelves.addAll(names);
-        }
-        return records;
+        loadMemberships(found, null);
+        return new ArrayList<>(found.values());
     }
 
     Pack.Record get(String id) {
@@ -199,7 +215,7 @@ final class Library implements Pack.Store {
         try {
             if (!cursor.moveToFirst()) return null;
             Pack.Record record = read(cursor);
-            record.shelves.addAll(shelfNames(id));
+            loadMemberships(Collections.singletonMap(id, record), id);
             return record;
         } finally {
             cursor.close();
@@ -220,35 +236,33 @@ final class Library implements Pack.Store {
         return record;
     }
 
-    private Map<String, List<String>> shelvesByFile() {
-        Map<String, List<String>> map = new LinkedHashMap<String, List<String>>();
-        Cursor cursor = db.rawQuery("SELECT m.file_id,s.name FROM membership m JOIN shelves s ON s.id=m.shelf_id ORDER BY s.name", null);
-        try {
-            while (cursor.moveToNext()) {
-                String fileId = cursor.getString(0);
-                List<String> names = map.get(fileId);
-                if (names == null) {
-                    names = new ArrayList<String>();
-                    map.put(fileId, names);
+    private void loadMemberships(Map<String, Pack.Record> records, String onlyId) {
+        String sql = "SELECT m.file_id,s.name,p.path,p.bound_name FROM membership m "
+                + "JOIN shelves s ON s.id=m.shelf_id "
+                + "LEFT JOIN member_paths p ON p.file_id=m.file_id AND p.shelf_id=m.shelf_id"
+                + (onlyId == null ? "" : " WHERE m.file_id=?") + " ORDER BY s.name,p.path";
+        try (Cursor rows = db.rawQuery(sql, onlyId == null ? null : new String[]{onlyId})) {
+            while (rows.moveToNext()) {
+                Pack.Record record = records.get(rows.getString(0));
+                if (record == null) continue;
+                String shelf = rows.getString(1);
+                List<String> path;
+                if (rows.isNull(2)) {
+                    path = Collections.singletonList(shelf);
+                } else {
+                    path = new ArrayList<>();
+                    for (Object part : Json.asList(Json.parse(rows.getString(2)))) path.add((String) part);
+                    if (!shelf.equals(rows.getString(3))) path.set(path.size() - 1, shelf);
                 }
-                names.add(cursor.getString(1));
+                record.addPath(shelf, path);
             }
-        } finally {
-            cursor.close();
         }
-        return map;
     }
 
-    List<String> shelfNames(String fileId) {
-        List<String> names = new ArrayList<String>();
-        Cursor cursor = db.rawQuery("SELECT s.name FROM membership m JOIN shelves s ON s.id=m.shelf_id WHERE m.file_id=? ORDER BY s.name",
-                new String[]{fileId});
-        try {
-            while (cursor.moveToNext()) names.add(cursor.getString(0));
-        } finally {
-            cursor.close();
+    private String shelfName(long id) {
+        try (Cursor c = db.rawQuery("SELECT name FROM shelves WHERE id=?",new String[]{String.valueOf(id)})) {
+            return c.moveToFirst() ? c.getString(0) : null;
         }
-        return names;
     }
 
     static final class Shelf {
@@ -342,8 +356,14 @@ final class Library implements Pack.Store {
     }
 
     void deleteShelf(long id) {
-        db.delete("membership", "shelf_id=?", new String[]{String.valueOf(id)});
-        db.delete("shelves", "id=?", new String[]{String.valueOf(id)});
+        db.beginTransaction();
+        try {
+            db.delete("membership", "shelf_id=?", new String[]{String.valueOf(id)});
+            db.delete("shelves", "id=?", new String[]{String.valueOf(id)});
+            db.setTransactionSuccessful();
+        } finally {
+            db.endTransaction();
+        }
     }
 
     void assign(long shelf, List<String> fileIds) {
@@ -366,13 +386,52 @@ final class Library implements Pack.Store {
         try {
             for(String id:fileIds){
                 Pack.Record r=get(id);if(r==null)continue;
-                ContentValues values=new ContentValues();values.put("id",java.util.UUID.randomUUID().toString());values.put("sha",r.sha);values.put("payload",Json.write(r.toJson()));values.put("size",r.size);
+                ContentValues values=new ContentValues();values.put("id",java.util.UUID.randomUUID().toString());values.put("sha",r.sha);values.put("payload",Json.write(trashSnapshot(r)));values.put("size",r.size);
                 db.insertOrThrow("trash",null,values);
                 db.delete("membership","file_id=?",new String[]{id});db.delete("files","id=?",new String[]{id});
             }
             db.setTransactionSuccessful();
         } finally {db.endTransaction();}
     }
+    private Map<String,Object> trashSnapshot(Pack.Record record) {
+        Map<String,Object> data = record.toJson();
+        List<Object> links = new ArrayList<>();
+        try (Cursor c = db.rawQuery("SELECT s.id,s.name FROM membership m JOIN shelves s ON s.id=m.shelf_id "
+                + "WHERE m.file_id=?",new String[]{record.id})) {
+            while (c.moveToNext()) {
+                String name = c.getString(1);
+                Map<String,Object> link = new LinkedHashMap<>();
+                link.put("id", c.getLong(0));
+                link.put("name", name);
+                link.put("paths", new ArrayList<>(record.pathsFor(name)));
+                links.add(link);
+            }
+        }
+        data.put("tablet_shelf_links", links);
+        return data;
+    }
+
+    private void restoreShelves(Pack.Record record, Map<String,Object> snapshot) {
+        try {
+            if (!snapshot.containsKey("tablet_shelf_links")) {
+                Pack.readCollections(record, snapshot);
+                return;
+            }
+            for (Object raw : Json.asList(snapshot.get("tablet_shelf_links"))) {
+                Map<String,Object> link = Json.asMap(raw);
+                String current = shelfName(((Number) link.get("id")).longValue());
+                if (current == null) continue;
+                for (Object storedPath : Json.asList(link.get("paths"))) {
+                    List<String> path = Pack.readPath(storedPath);
+                    if (!current.equals(link.get("name"))) path.set(path.size() - 1, current);
+                    record.addPath(current, path);
+                }
+            }
+        } catch (java.io.IOException e) {
+            throw new IllegalStateException("回收站中的分类路径无效", e);
+        }
+    }
+
     List<Map<String,Object>> trashRows(){
         List<Map<String,Object>> rows=new ArrayList<Map<String,Object>>();Cursor c=db.rawQuery("SELECT id,payload FROM trash ORDER BY rowid DESC",null);
         try{while(c.moveToNext()){Map<String,Object> row=new LinkedHashMap<String,Object>();row.put("id",c.getString(0));row.put("record",Json.asMap(Json.parse(c.getString(1))));rows.add(row);}}
@@ -385,7 +444,7 @@ final class Library implements Pack.Store {
             try{if(!c.moveToFirst())return;m=Json.asMap(Json.parse(c.getString(0)));}finally{c.close();}
             Pack.Record r=new Pack.Record();r.id=Json.str(m,"id","");r.sha=Json.str(m,"sha","");r.name=Json.str(m,"name","");r.kind=Json.str(m,"kind","document");r.addedAt=Json.str(m,"added_at","");r.source=Json.str(m,"source_name","");r.starred=Json.integer(m,"starred",0);r.size=objectPath(r.sha).length();
             List<String> tags=new ArrayList<String>();for(Object tag:Json.asList(m.get("tags")))tags.add((String)tag);r.tags=String.join("\u0001",tags);
-            for(Object shelf:Json.asList(m.get("collections")))r.shelves.add((String)shelf);
+            restoreShelves(r,m);
             put(r);db.delete("trash","id=?",new String[]{id});db.setTransactionSuccessful();
         }finally{db.endTransaction();}
     }
@@ -395,7 +454,19 @@ final class Library implements Pack.Store {
             Cursor c=db.rawQuery("SELECT sha FROM trash WHERE id=?",new String[]{id});try{if(c.moveToFirst())sha=c.getString(0);}finally{c.close();}
             db.delete("trash","id=?",new String[]{id});db.setTransactionSuccessful();
         }finally{db.endTransaction();}
-        if(sha!=null){Cursor count=db.rawQuery("SELECT (SELECT count(*) FROM files WHERE sha=?)+(SELECT count(*) FROM trash WHERE sha=?)",new String[]{sha,sha});try{if(count.moveToFirst()&&count.getInt(0)==0)objectPath(sha).delete();}finally{count.close();}}
+        if (sha != null) discardUnusedObject(sha);
+    }
+
+    void discardUnusedObject(String sha) {
+        db.beginTransaction();
+        try (Cursor count = db.rawQuery(
+                "SELECT (SELECT count(*) FROM files WHERE sha=?) + (SELECT count(*) FROM trash WHERE sha=?)",
+                new String[]{sha, sha})) {
+            if (count.moveToFirst() && count.getLong(0) == 0) objectPath(sha).delete();
+            db.setTransactionSuccessful();
+        } finally {
+            db.endTransaction();
+        }
     }
     void clearAll(){List<String> ids=new ArrayList<String>();for(Pack.Record r:all())ids.add(r.id);remove(ids);}
 
@@ -411,7 +482,7 @@ final class Library implements Pack.Store {
     private static String cleanShelf(String name) {
         if (name == null) return "";
         String clean = name.trim().replaceAll("\\s+", " ");
-        if (clean.length() > 40) clean = clean.substring(0, 40);
+        if (Pack.characterCount(clean) > 40) clean = clean.substring(0, clean.offsetByCodePoints(0, 40));
         return clean;
     }
 

@@ -9,7 +9,7 @@ JDK="$JAVA_HOME/bin"
 OUT=build-audit
 mkdir -p "$OUT/gen" "$OUT/classes" "$OUT/dex" "$OUT/res/raw"
 rm -f "$OUT/res/raw/fixture.vaultpack"
-python3 ../tools/android_smoke.py --fixture "$OUT/res/raw/fixture.vaultpack"
+cp test/audit/res/raw/fixture.vaultpack "$OUT/res/raw/fixture.vaultpack"
 "$BT/aapt2" compile --dir "$OUT/res" -o "$OUT/resources.zip"
 "$BT/aapt2" link -o "$OUT/base.apk" -I "$PLATFORM" --manifest test/audit/AndroidManifest.xml -R "$OUT/resources.zip" --java "$OUT/gen"
 "$JDK/javac" -encoding UTF-8 -source 8 -target 8 -bootclasspath "$PLATFORM" -classpath "$PLATFORM" -d "$OUT/classes" src/local/shiyue/vault/{Json,Pack,Library}.java test/local/shiyue/vault/IntegrityInstrumentation.java

@@ -3,10 +3,13 @@ import logging
 import re
 import sys
 import threading
+import warnings
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent / 'vendor'))
-import jieba
+with warnings.catch_warnings():
+    warnings.filterwarnings('ignore', category=SyntaxWarning)
+    import jieba
 
 jieba.setLogLevel(logging.ERROR)
 _tokenizer = jieba.Tokenizer()

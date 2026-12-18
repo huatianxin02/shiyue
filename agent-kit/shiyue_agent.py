@@ -46,8 +46,8 @@ def require_tree(client):
 
 def require_write(client, capability):
     status = client.request('/api/status')
-    if not re.fullmatch(r'1\.(?:9|10)\.\d+', status.get('version', '')) or status.get('capabilities', {}).get(capability) != 1:
-        raise ValueError('当前接入包写入已验证范围为拾页 1.9.x / 1.10.x，且必须声明能力 '+capability+'；当前转为只读。请查看接入包说明和发行说明')
+    if not re.fullmatch(r'1\.(?:9|10|11)\.\d+', status.get('version', '')) or status.get('capabilities', {}).get(capability) != 1:
+        raise ValueError('当前接入包写入已验证范围为拾页 1.9.x–1.11.x，且必须声明能力 '+capability+'；当前转为只读。请查看接入包说明和发行说明')
 
 
 def classify(client, args):
@@ -127,8 +127,8 @@ def run(args, client):
         return {'ok':True,'app_version':status['version'],'data_path':status['data_path'],
                 'files':status['stats']['files'],'collections':status['collections'],
                 'collection_max_depth':status.get('collection_max_depth',1),
-                'capabilities':status.get('capabilities',{}), 'kit_version':'1.3.0',
-                'write_compatible':bool(re.fullmatch(r'1\.(?:9|10)\.\d+',status['version'])) and status.get('capabilities',{}).get('classify')==1,
+                'capabilities':status.get('capabilities',{}), 'kit_version':'1.4.0',
+                'write_compatible':bool(re.fullmatch(r'1\.(?:9|10|11)\.\d+',status['version'])) and status.get('capabilities',{}).get('classify')==1,
                 'profiles':client.request('/api/knowledge/profiles')}
     if args.command == 'collection-create':
         require_write(client, 'collection_tree')
@@ -171,6 +171,8 @@ def run(args, client):
     params = {'profile':args.profile}
     if args.command == 'search':
         params.update(q=args.query,limit=args.limit,include_children=str(not args.direct_only).lower(),include_paths=str(args.include_paths).lower())
+        if args.mode and args.mode != 'auto': params['mode'] = args.mode
+        if args.cursor: params['cursor'] = args.cursor
         for name, values in [('collection_ids',[ident(x) for x in args.collection_id]), ('collection_paths',[collection_path(x) for x in args.collection_path]), ('tags',normal_names(args.tag,80))]:
             if values:params[name]=json.dumps(values,ensure_ascii=False)
         route='/api/knowledge/search'
@@ -209,6 +211,8 @@ def parser():
     search.add_argument('--tag',action='append',default=[])
     search.add_argument('--direct-only',action='store_true',help='只搜索分类本级')
     search.add_argument('--include-paths',action='store_true',help='返回当前 profile 内命中文件的索引路径')
+    search.add_argument('--mode',choices=['auto','hybrid','lexical'],default='auto',help='检索模式（auto/hybrid/lexical）')
+    search.add_argument('--cursor',default='',help='翻页游标（由上一次搜索的 next_cursor 返回）')
     prefer=sub.add_parser('prefer',help='明确指定优先条目；只添加关系，不删除或隐藏旧证据')
     prefer.add_argument('--id',required=True)
     choice=prefer.add_mutually_exclusive_group(required=True);choice.add_argument('--preferred-id');choice.add_argument('--clear',action='store_true')

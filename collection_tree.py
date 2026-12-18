@@ -1,6 +1,7 @@
 """Nine-level logical collections, shared by the UI and authenticated agent APIs."""
 from contextlib import closing
 from datetime import datetime, timezone
+import re
 import sqlite3
 import uuid
 
@@ -64,6 +65,33 @@ def collection_rows(connection):
     return result
 
 
+def quarantine_redundant_links(c):
+    """Archive only malformed aggregates whose entire membership already exists."""
+    rows=c.execute("""SELECT cf.rowid,cf.* FROM collection_files cf JOIN collections co ON co.id=cf.collection_id
+        LEFT JOIN files f ON f.id=cf.file_id WHERE f.id IS NULL AND length(cf.file_id) BETWEEN 65 AND 32999""").fetchall()
+    for row in rows:
+        joined=row['file_id']
+        if not isinstance(joined,str) or not re.fullmatch(r'[0-9a-f]{32}(?: [0-9a-f]{32}){1,999}',joined):
+            continue
+        ids=joined.split()
+        members={r[0] for r in c.execute("""SELECT f.id FROM collection_files cf JOIN files f ON f.id=cf.file_id
+                                              WHERE cf.collection_id=?""",(row['collection_id'],))}
+        if not set(ids).issubset(members):
+            continue
+        c.execute("""CREATE TABLE IF NOT EXISTS collection_link_recovery(
+                  collection_id TEXT, file_id TEXT, added_at TEXT, quarantined_at TEXT NOT NULL)""")
+        c.execute("INSERT INTO collection_link_recovery VALUES(?,?,?,?)",
+                  (row['collection_id'],joined,row['added_at'],stamp()))
+        c.execute("DELETE FROM collection_files WHERE rowid=? AND file_id=?",(row['rowid'],joined))
+    # Keep this invariant even if an outside SQLite client forgot foreign_keys.
+    for event in ('INSERT','UPDATE OF file_id,collection_id'):
+        c.execute(f"""CREATE TRIGGER IF NOT EXISTS valid_collection_link_{event.split()[0]}
+                 BEFORE {event} ON collection_files
+                 WHEN NOT EXISTS(SELECT 1 FROM files WHERE id=NEW.file_id)
+                   OR NOT EXISTS(SELECT 1 FROM collections WHERE id=NEW.collection_id)
+                 BEGIN SELECT RAISE(ABORT,'分类与文件须逐项关联，请使用分类接口'); END""")
+
+
 class CollectionFeatures:
     def init_collections(self):
         with self.db() as connection:
@@ -92,6 +120,7 @@ class CollectionFeatures:
             connection.execute('CREATE UNIQUE INDEX IF NOT EXISTS collections_root_name ON collections(name COLLATE NOCASE) WHERE parent_id IS NULL')
             connection.execute('CREATE UNIQUE INDEX IF NOT EXISTS collections_sibling_name ON collections(parent_id,name COLLATE NOCASE) WHERE parent_id IS NOT NULL')
             connection.execute('CREATE INDEX IF NOT EXISTS collections_parent ON collections(parent_id)')
+            quarantine_redundant_links(connection)
             connection.execute("INSERT OR REPLACE INTO settings VALUES('collections_schema','3')")
 
     def _collection_name(self, name):
@@ -299,6 +328,9 @@ class CollectionFeatures:
                 connection.execute('DELETE FROM collection_files WHERE collection_id=? AND file_id IN ('+
                                    ','.join('?' for _ in ids)+')',[cid]+ids)
             changed = connection.total_changes-before_memberships
+            member_count = connection.execute(
+                'SELECT count(*) FROM collection_files WHERE collection_id=? AND file_id IN (' +
+                ','.join('?' for _ in ids) + ')', [cid, *ids]).fetchone()[0]
             result = next(row for row in collection_rows(connection) if row['id']==cid)
         self._sync_collection_metadata(ids)
-        return {'collection':result,'changed':changed,'action':action,'created':created}
+        return {'collection':result,'changed':changed,'member_count':member_count,'action':action,'created':created}

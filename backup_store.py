@@ -122,26 +122,56 @@ class RepositoryFeatures:
             raise ValueError('备份仓库标识无效')
         return root
 
-    def repository_plan(self, path, include_external=False):
+    def repository_plan(self, path, include_external=False, allow_offline_external=False):
         root = self.repository_root(path)
-        if type(include_external) is not bool:
+        if type(include_external) is not bool or type(allow_offline_external) is not bool:
             raise ValueError('外部原件选项无效')
         with self.db() as c:
-            rows = [dict(r) for r in c.execute('SELECT sha,size,vault_path FROM objects')]
+            rows = [dict(r) for r in c.execute('SELECT sha,size,vault_path FROM objects WHERE sha NOT IN(SELECT sha FROM origin_objects)')]
             locations = {}
-            for r in c.execute('SELECT sha,origin_path FROM files'):
+            names = {}
+            for r in c.execute('SELECT sha,name,origin_path FROM files'):
                 locations.setdefault(r['sha'], []).append(r['origin_path'])
+                names.setdefault(r['sha'], []).append(r['name'])
         included = [r for r in rows if r['vault_path'] or (include_external and r['sha'] in locations)]
-        available = sum(r['size'] for r in included)
-        reused = sum(r['size'] for r in included if safe_path(root, f'objects/{r["sha"][:2]}/{r["sha"]}').is_file())
+        offline_objects = []
+        offline_files = []
+        reused = 0
+        eligible = []
+        for r in included:
+            in_repo = safe_path(root, f'objects/{r["sha"][:2]}/{r["sha"]}').is_file()
+            if in_repo:
+                reused += r['size']
+                eligible.append(r)
+                continue
+            if not r['vault_path']:
+                source = next((Path(p) for p in locations.get(r['sha'], []) if Path(p).is_file() and not Path(p).is_symlink()), None)
+                if source is None:
+                    offline_objects.append(r)
+                    for name in names.get(r['sha'], []):
+                        if len(offline_files) < 50:
+                            offline_files.append(name)
+                    if not allow_offline_external:
+                        eligible.append(r)
+                    continue
+            eligible.append(r)
+        available = sum(r['size'] for r in eligible)
         probe = root
         while not probe.exists():
             probe = probe.parent
-        return {'path': str(root), 'objects': len(included), 'total_bytes': available,
+        notice = '复用对象仍逐个校验 SHA-256；只备份与索引一致的原件，缺失或变化会停止发布快照。'
+        if include_external and offline_objects:
+            if allow_offline_external:
+                notice = f'将跳过 {len(offline_objects)} 个当前离线的外部原件并写入缺件清单；其余在线原件仍逐个校验 SHA-256，内容变化会停止发布快照。'
+            else:
+                notice = f'当前有 {len(offline_objects)} 个外部原件离线，默认会中止发布快照；请先连接来源，或勾选允许跳过离线原件。'
+        return {'path': str(root), 'objects': len(eligible), 'total_bytes': available,
                 'new_bytes_estimate': available - reused, 'reuse_bytes_estimate': reused,
                 'database_bytes': self.dbpath.stat().st_size, 'free_bytes': shutil.disk_usage(probe).free,
-                'include_external': include_external, 'same_volume': os.stat(probe).st_dev == os.stat(self.root).st_dev,
-                'notice': '复用对象仍逐个校验 SHA-256；只备份与索引一致的原件，缺失或变化会停止发布快照。'}
+                'include_external': include_external, 'allow_offline_external': allow_offline_external,
+                'offline_external_objects': len(offline_objects), 'offline_external_files': offline_files,
+                'same_volume': os.stat(probe).st_dev == os.stat(self.root).st_dev,
+                'notice': notice}
 
     def repository_list(self, path):
         root = self.repository_root(path)
@@ -166,7 +196,8 @@ class RepositoryFeatures:
         from vault import atomic_write
         root = self.repository_root(payload['path'])
         include_external = payload.get('include_external', False)
-        if type(include_external) is not bool:
+        allow_offline_external = payload.get('allow_offline_external', False)
+        if type(include_external) is not bool or type(allow_offline_external) is not bool:
             raise ValueError('外部原件选项无效')
         root.mkdir(parents=True, exist_ok=True)
         marker = root / 'shiyue-repository.json'
@@ -178,7 +209,7 @@ class RepositoryFeatures:
             (root / name).mkdir(exist_ok=True)
         stage = Path(tempfile.mkdtemp(dir=root / 'snapshots', prefix='.partial-'))
         identifier = datetime.now().strftime('%Y%m%d-%H%M%S-') + uuid.uuid4().hex[:8]
-        checks, sizes, reused, added = {}, {}, 0, 0
+        checks, sizes, reused, added, skipped_offline = {}, {}, 0, 0, []
         try:
             with self.lock:
                 database = stage / 'library.sqlite3'
@@ -186,7 +217,7 @@ class RepositoryFeatures:
                     src.backup(dst)
                 with closing(sqlite3.connect(database)) as c:
                     c.row_factory = sqlite3.Row
-                    objects = [dict(r) for r in c.execute('SELECT sha,size,vault_path FROM objects')]
+                    objects = [dict(r) for r in c.execute('SELECT sha,size,vault_path FROM objects WHERE sha NOT IN(SELECT sha FROM origin_objects)')]
                     files = [dict(r) for r in c.execute('SELECT id,sha,name,origin_path FROM files')]
                     locations = {}
                     for f in files:
@@ -196,7 +227,14 @@ class RepositoryFeatures:
                         if obj['vault_path'] or (include_external and obj['sha'] in locations):
                             covered.append(obj)
                     self.job_update(jid, total=len(covered))
-                    needed = sum(o['size'] for o in covered if not safe_path(root, f'objects/{o["sha"][:2]}/{o["sha"]}').is_file())
+                    needed = 0
+                    for o in covered:
+                        if safe_path(root, f'objects/{o["sha"][:2]}/{o["sha"]}').is_file():
+                            continue
+                        if not o['vault_path'] and allow_offline_external:
+                            if not any(Path(p).is_file() and not Path(p).is_symlink() for p in locations.get(o['sha'], [])):
+                                continue
+                        needed += o['size']
                     if shutil.disk_usage(root).free < needed + database.stat().st_size + 32 * 1024 ** 2:
                         raise ValueError('备份磁盘空间不足')
                     for index, obj in enumerate(covered):
@@ -219,6 +257,14 @@ class RepositoryFeatures:
                             else:
                                 source = next((Path(p) for p in locations.get(sha, []) if Path(p).is_file() and not Path(p).is_symlink()), None)
                             if source is None or source.is_symlink() or not source.is_file():
+                                if not obj['vault_path'] and allow_offline_external:
+                                    skipped_offline.append({
+                                        'sha256': sha,
+                                        'indexed_bytes': obj['size'],
+                                        'files': [f['name'] for f in files if f['sha'] == sha][:10],
+                                    })
+                                    self.job_update(jid, done=index + 1)
+                                    continue
                                 raise ValueError('原件离线，快照未发布；请连接来源后重试')
                             fd, temp = tempfile.mkstemp(dir=target.parent, prefix='.copy-')
                             try:
@@ -252,6 +298,9 @@ class RepositoryFeatures:
                             'created_at': datetime.now(timezone.utc).isoformat(), 'checksums': checks, 'sizes': sizes,
                             'external_objects': len(external), 'external_object_manifest': external,
                             'external_files': external_files, 'include_external': include_external,
+                            'allow_offline_external': allow_offline_external,
+                            'skipped_offline_objects': len(skipped_offline),
+                            'skipped_offline_external': skipped_offline,
                             'database_compacted': True}
                 atomic_write(stage / 'backup.json', json.dumps(metadata, ensure_ascii=False).encode())
                 with (stage / 'library.sqlite3.gz').open('rb') as stream:
@@ -259,9 +308,10 @@ class RepositoryFeatures:
                 destination = root / 'snapshots' / identifier
                 os.replace(stage, destination)
             with self.db() as c:
-                c.execute("INSERT OR REPLACE INTO settings VALUES('last_repository_backup',?)", (json.dumps({'path': str(destination), 'created_at': metadata['created_at'], 'external_objects': len(external)}),))
+                c.execute("INSERT OR REPLACE INTO settings VALUES('last_repository_backup',?)", (json.dumps({'path': str(destination), 'created_at': metadata['created_at'], 'external_objects': len(external), 'skipped_offline_objects': len(skipped_offline)}),))
             return {'path': str(destination), 'added_bytes': added, 'reused_bytes': reused,
-                    'external_objects': len(external), 'objects': len(checks) - 1}
+                    'external_objects': len(external), 'skipped_offline_objects': len(skipped_offline),
+                    'objects': len(checks) - 1}
         finally:
             if stage.exists():
                 shutil.rmtree(stage)

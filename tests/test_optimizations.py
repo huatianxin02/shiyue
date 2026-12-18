@@ -79,12 +79,12 @@ class DerivativeCacheTests(unittest.TestCase):
         head, body = sock.outgoing.getvalue().split(b'\r\n\r\n', 1)
         return int(head.split()[1]), head.decode(), body
 
-    def test_thumbnail_is_immutable_so_a_photo_grid_can_reuse_it(self):
+    def test_derivatives_cannot_be_cached_after_original_state_changes(self):
         code, headers, body = self.request('/api/files/thumbfile/thumbnail')
         self.assertEqual(code, 200); self.assertEqual(body, b'\xff\xd8\xff\xd9')
         cache = [line for line in headers.split('\r\n') if line.lower().startswith('cache-control')]
         self.assertEqual(len(cache), 1, cache)
-        self.assertIn('immutable', cache[0])
+        self.assertIn('no-store', cache[0])
 
     def test_json_responses_stay_uncacheable(self):
         code, headers, _ = self.request('/api/files')

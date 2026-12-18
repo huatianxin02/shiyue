@@ -56,6 +56,8 @@ class Features:
             tree={row['id']:row for row in collection_rows(c)}
             for membership in memberships: membership['path']=tree[membership['collection_id']]['path']
             payload = {'files': files, 'sources': source_rows, 'revisions': revisions, 'memberships': memberships, 'reading': [dict(r) for r in c.execute('SELECT * FROM reading') if r['file_id'] in fids]}
+            payload['lan_reading_state']=[dict(r) for r in c.execute('SELECT * FROM lan_reading_state WHERE file_id IN (SELECT value FROM json_each(?))',(json.dumps(sorted(fids)),))]
+            payload['reading_notes']=[dict(r) for r in c.execute('SELECT * FROM reading_notes') if r['file_id'] in fids]
             payload['notes']=[dict(r) for r in c.execute('SELECT * FROM file_notes') if r['file_id'] in fids]
             bid = uuid.uuid4().hex
             label = source_rows[0]['name'] if source_id else files[0]['name'] if len(files) == 1 else f'{len(files)} 份资料'
@@ -101,6 +103,10 @@ class Features:
                 cols = ('id','sha','source_id','name','origin_path','kind','tags','starred','added_at','updated_at')
                 c.execute('INSERT INTO files(' + ','.join(cols) + ') VALUES(' + ','.join('?' for _ in cols) + ')', [f[k] for k in cols])
                 self._index(c, f['id'])
+            for row in p.get('lan_reading_state', []):
+                c.execute('INSERT INTO lan_reading_state(file_id,sha,revision,progress,bookmarks,annotations) VALUES(:file_id,:sha,:revision,:progress,:bookmarks,:annotations)',row)
+            for note in p.get('reading_notes', []):
+                c.execute('INSERT INTO reading_notes VALUES(:id,:file_id,:sha,:extraction_id,:section,:label,:kind,:evidence,:body,:model,:shared,:created_at,:updated_at)',note)
             for n in p.get('notes', []):
                 c.execute('INSERT OR REPLACE INTO file_notes VALUES(?,?,?)',(n['file_id'],n['body'],n['updated_at']))
             for r in p.get('reading', []): c.execute('INSERT OR REPLACE INTO reading VALUES(?,?,?)', (r['file_id'],r['page'],r['updated_at']))
@@ -285,6 +291,8 @@ class Features:
             if stage.exists(): shutil.rmtree(stage, ignore_errors=True)
 
     def relocate_source(self, sid, new_root, apply=False):
+        with self.db() as c:
+            if c.execute("SELECT 1 FROM files JOIN origin_locks ON files.id=origin_locks.file_id WHERE source_id=?",(sid,)).fetchone(): raise ValueError("来源包含已加锁原件，请先解除加锁再迁移")
         root = Path(new_root).expanduser()
         if root.is_symlink(): raise ValueError('请选择实际文件或文件夹')
         root = root.resolve()
@@ -301,13 +309,16 @@ class Features:
             if candidate.is_symlink() or (s['kind'] != 'file' and root not in candidate.resolve().parents): missing.append(f['name']); continue
             if not candidate.is_file(): missing.append(f['name']); continue
             if sha256(candidate) != f['sha']: changed.append(f['name']); continue
-            matches.append((str(candidate), f['id']))
+            matches.append((str(candidate), f['id'], f['sha'], f['origin_path']))
         if apply:
             if not matches: raise ValueError('没有哈希一致的文件，未更改来源')
             with self.lock, self.db() as c:
+                c.execute('BEGIN IMMEDIATE')
                 live = c.execute('SELECT root FROM sources WHERE id=?', (sid,)).fetchone()
                 if not live or live[0] != s['root']: raise ValueError('来源已变化，请重新预览')
-                c.executemany('UPDATE files SET origin_path=? WHERE id=?', matches)
+                updated = c.executemany('UPDATE files SET origin_path=? WHERE id=? AND sha=? AND origin_path=?', matches)
+                if updated.rowcount!=len(matches):raise ValueError('资料版本已变化，请重新预览')
+                c.execute("UPDATE source_watch SET next_check=0,generation=generation+1,fingerprint='' WHERE source_id=?",(sid,))
                 c.execute('UPDATE sources SET root=? WHERE id=?', (str(root), sid))
                 c.execute('DELETE FROM scan_state WHERE file_id IN (SELECT id FROM files WHERE source_id=?)', (sid,))
             self.manifest()
@@ -368,7 +379,8 @@ class Features:
         with self.lock, self.db() as c:
             row = c.execute('SELECT chunks_json FROM objects WHERE sha=?', (f['sha'],)).fetchone()
             if not row: raise ValueError('资料已被移除')
-            base = [ch for ch in json.loads(row[0]) if not ch.get('ocr')]
+            from knowledge_index import load_object_chunks
+            base = [ch for ch in load_object_chunks(c, f['sha'], row[0]) if not ch.get('ocr')]
             c.execute('UPDATE objects SET chunks_json=? WHERE sha=?', (json.dumps(base + chunks, ensure_ascii=False), f['sha']))
             c.execute('INSERT OR REPLACE INTO ocr VALUES(?,?,?)', (f['sha'], json.dumps(chunks, ensure_ascii=False), stamp()))
             for row in c.execute('SELECT id FROM files WHERE sha=?', (f['sha'],)).fetchall(): self._index(c, row[0])

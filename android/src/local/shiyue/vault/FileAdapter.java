@@ -30,6 +30,7 @@ final class FileAdapter extends BaseAdapter {
 
     private final Context context;
     private final Listener listener;
+    private final boolean localThumbnails;
     private final Set<String> selected=new HashSet<String>();
     void setSelection(Set<String> ids){selected.clear();selected.addAll(ids);notifyDataSetChanged();}
     private final List<Pack.Record> rows = new ArrayList<Pack.Record>();
@@ -37,8 +38,13 @@ final class FileAdapter extends BaseAdapter {
     private final SimpleDateFormat printer = new SimpleDateFormat("MM-dd", Locale.CHINA);
 
     FileAdapter(Context context, Listener listener) {
+        this(context, listener, true);
+    }
+
+    FileAdapter(Context context, Listener listener, boolean localThumbnails) {
         this.context = context;
         this.listener = listener;
+        this.localThumbnails = localThumbnails;
         parser.setTimeZone(TimeZone.getTimeZone("UTC"));
     }
 
@@ -129,7 +135,7 @@ final class FileAdapter extends BaseAdapter {
         convert.setBackgroundColor(selected.contains(record.id)?Ui.SOFT:android.graphics.Color.TRANSPARENT);
         holder.badge.setBackground(new android.graphics.drawable.LayerDrawable(new android.graphics.drawable.Drawable[] {Ui.round(context, kindSoft(record.kind), 8), new Ui.LineIcon(record.kind, kindInk(record.kind))}));
         holder.badge.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
-        Thumbs.load(context,record,holder.badge);
+        if (localThumbnails) Thumbs.load(context,record,holder.badge);
         holder.meta.setText(metaLine(record));
         if (record.shelves.isEmpty()) {
             holder.shelf.setVisibility(View.GONE);

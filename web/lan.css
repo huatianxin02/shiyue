@@ -1,0 +1,82 @@
+#lan-dialog {
+  width: min(780px, calc(100vw - 28px)); max-width: none;
+  max-height: calc(100vh - 32px); padding: 0; overflow: hidden; color: var(--ink);
+}
+#lan-dialog[open] { display: flex; flex-direction: column; }
+#lan-dialog > .dialog-heading { margin: 0; padding: 12px 22px; border-bottom: 1px solid var(--line); flex: none; }
+#lan-dialog > .dialog-heading h2 { margin: 0; }
+#lan-dialog .lan-body { overflow: auto; min-height: 0; padding: 16px 22px; }
+#lan-dialog h3 { font-size: 16px; margin: 0; color: var(--ink); }
+#lan-dialog .lan-connection { border: 1px solid var(--line); background: var(--bg); padding: 14px 16px; border-radius: 9px; }
+.lan-status-line, .lan-status-line > div, .lan-actions, .lan-section-title, .lan-catalog-controls, .lan-footer-actions,
+.lan-install, .lan-search, .lan-tabs, .lan-mode, .lan-kinds { display: flex; align-items: center; gap: 8px; }
+.lan-status-line, .lan-footer-actions, .lan-catalog-controls { justify-content: space-between; }
+#lan-dialog .primary, #lan-dialog .secondary { min-height: 32px; padding: 5px 12px; }
+#lan-dialog .lan-hint { color: var(--muted); margin: 7px 0 10px; font-size: 12px; }
+.lan-state,.lan-draft { font-size: 12px; color: var(--muted); }
+.lan-state[data-running="true"] { color: var(--positive); }
+.lan-state[data-running="true"]::before { content: '●'; margin-right: 5px; font-size: 8px; vertical-align: 2px; }
+.lan-facts { display:grid; grid-template-columns:1fr 1.3fr 1fr; gap:12px; margin: 12px 0; }
+.lan-facts dt,.lan-facts small,.lan-footer-actions small { color:var(--muted);font-size:12px; }
+.lan-facts dd { display:flex;align-items:center;gap:6px;margin:2px 0 0;min-height:28px;overflow-wrap:anywhere; }
+.lan-facts code { font:600 17px ui-monospace,monospace;letter-spacing:.08em; }
+#lan-dialog .text-button { min-height:28px; }
+.lan-install { border-top:1px solid var(--line);padding-top:9px; }
+.lan-install label { font-size:12px;color:var(--muted);white-space:nowrap; }
+#lan-dialog .lan-install input, #lan-dialog .lan-search input { flex:1; min-width:0; width:auto; }
+#lan-dialog input[type=text], #lan-dialog input[type=search], #lan-dialog select { background:var(--paper);color:var(--ink);border:1px solid var(--line);border-radius:6px;padding:5px 8px;min-height:32px; }
+#lan-dialog #lan-scope { margin:18px 0 0; }
+.lan-section-title { justify-content:space-between; margin-bottom:8px; }
+#lan-dialog fieldset { min-width:0;border:0;padding:0;margin:6px 0;gap:14px;flex-wrap:wrap; }
+#lan-dialog fieldset legend {float:left;font-size:12px;color:var(--muted);padding:3px 7px 1px 0;}
+#lan-dialog fieldset label { display:inline-flex;align-items:center;gap:5px;font-size:13px;white-space:nowrap; }
+#lan-dialog input[type=checkbox], #lan-dialog input[type=radio] { width:16px;height:16px;padding:0;margin:0;flex:0 0 16px; }
+.lan-catalog-controls { margin:13px 0 8px; }
+.lan-tabs {display:inline-flex;gap:2px;padding:2px;background:var(--nav);border-radius:7px;}
+.lan-tabs button {border-radius:5px;padding:4px 13px;font-size:13px;}
+.lan-tabs button[aria-pressed="true"] {background:var(--paper);color:var(--accent);box-shadow:0 1px 3px var(--shadow);}
+.lan-search > select { max-width:45%; }
+.lan-items { margin-top:6px;min-height:52px;max-height:240px;overflow:auto;border:1px solid var(--line);border-radius:7px;background:var(--paper); }
+.lan-row {display:flex;align-items:center;gap:9px;min-height:38px;padding:5px 10px;}
+.lan-row + .lan-row {border-top:1px solid var(--line);}
+.lan-row > span:first-of-type { flex:1; min-width:0; overflow-wrap:anywhere;font-size:13px; }
+.lan-row small { color:var(--muted); font-size:11px; }
+.lan-row select { flex:none; }
+.lan-empty {color:var(--muted);padding:6px 12px;font-size:13px;}
+.lan-footer {flex:none;border-top:1px solid var(--line);padding:10px 22px;background:var(--paper);}
+.lan-footer-actions small {margin-left:10px;}
+#lan-message,#lan-conflict {font-size:12px;margin:0 0 5px;color:var(--muted);}
+#lan-message[data-error="true"],#lan-conflict {color:var(--danger);}
+@media (max-width:600px) {
+  #lan-dialog > .dialog-heading,.lan-footer { padding:8px 12px; }
+  #lan-dialog .lan-body { padding:10px 12px; }
+  #lan-dialog .lan-connection {padding:9px 11px;}
+  .lan-facts {grid-template-columns:1fr 1fr;gap:6px;}
+  .lan-install {flex-wrap:wrap;}
+  .lan-install label {width:100%;}
+  .lan-footer-actions small {display:block;margin-left:0;}
+  .lan-row small {max-width:6em;}
+}
+@media (max-height:540px) {
+  #lan-dialog {max-height:calc(100vh - 12px);}
+  #lan-dialog > .dialog-heading,.lan-footer {padding-top:5px;padding-bottom:5px;}
+}
+
+.lan-install-qr { display:flex;align-items:center;gap:14px;margin:10px 0 0; }
+.lan-install-qr img { flex:none;width:144px;height:144px;max-width:100%;background:white;border:1px solid var(--line);border-radius:5px;object-fit:contain;image-rendering:pixelated; }
+.lan-install-qr figcaption {font-size:12px;color:var(--muted);}
+@media(max-width:520px) {
+  #lan-dialog .lan-install input {flex:1 1 calc(100% - 80px);}
+  .lan-install-qr img {width:120px;height:120px;}
+}
+
+.lan-target-row,.lan-device-name {display:flex;align-items:center;flex-wrap:wrap;gap:7px 10px;}
+.lan-target-row {margin-bottom:9px;}
+.lan-target-row > label,.lan-device-name > label,.lan-device-panel small {font-size:12px;color:var(--muted);}
+.lan-target-row select {flex:1;max-width:365px;min-width:0;}
+.lan-device-panel {display:grid;grid-template-columns:max-content minmax(0,1fr);align-items:center;gap:6px 12px;background:var(--bg);border:1px solid var(--line);border-radius:7px;padding:10px 12px;}
+.lan-device-name {grid-column:1/-1;}
+#lan-dialog .lan-device-name input {width:min(200px,100%);}
+.lan-device-panel > label {display:flex;align-items:center;gap:6px;font-size:13px;}
+#lan-dialog .lan-device-name small {font-variant-numeric:tabular-nums;}
+@media(max-width:520px){.lan-device-panel {grid-template-columns:1fr;gap:4px;}.lan-device-name small {width:100%;}.lan-device-panel > small {padding-left:22px;}}

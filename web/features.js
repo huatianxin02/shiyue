@@ -7,11 +7,11 @@ async function showHealth(){
  const coverage=h.backup_coverage;
  const coverageText=coverage?`<p class="muted">托管对象 ${coverage.managed_objects} 个 · ${size(coverage.managed_bytes)}。当前有 ${coverage.external_files} 条资料记录的外部原件未纳入库内备份 · ${size(coverage.external_bytes)}（按记录累计），请备份到独立介质。</p>`:'';
  const verification=h.last_restore_verification;
- const indexHealth=h.knowledge?`<p class="muted">${h.knowledge.passages} 段原文 · ${h.knowledge.extractions} 个提取批次 · ${h.knowledge.notes} 份笔记 · ${h.knowledge.counts_consistent?'索引计数一致':'索引计数异常，建议重建'}</p><button id="rebuild-knowledge" class="secondary">重建检索索引</button>`:'';
+ const indexHealth=h.knowledge?`<p class="muted">${h.knowledge.passages} 段原文 · ${h.knowledge.extractions} 个提取批次 · ${h.knowledge.notes} 份笔记${h.knowledge.db_bytes?' · 数据库 '+size(h.knowledge.db_bytes):''} · ${h.knowledge.counts_consistent?'索引计数一致':'索引计数异常，建议重建'}</p><div class="knowledge-controls"><button id="rebuild-knowledge" class="secondary">重建检索索引</button><button id="compact-db" class="secondary">压缩并瘦身数据库</button></div>`:'';
  $('#health-body').innerHTML=`<p class="muted">备份：${h.last_backup?date(h.last_backup):'尚无备份'} · 可用空间 ${size(h.disk_free)} · ${h.failed_jobs} 项任务需处理</p>${coverageText}${indexHealth}<p class="muted">最近恢复校验：${verification?date(verification.verified_at):'尚无记录'}</p>`+sections.map(([label,files])=>`<section class="health-section"><h3>${label} <small>${files.length}</small></h3>${files.length?files.slice(0,100).map(f=>`<button class="health-file" data-health-file="${esc(f.id)}">${esc(f.name)}</button>`).join(''):'<p class="muted">没有发现</p>'}</section>`).join('');
 }
 $('#health-button').onclick=()=>action(showHealth);
-$('#health-body').onclick=e=>{if(e.target.closest('#rebuild-knowledge')){action(async()=>{await api('/knowledge/rebuild',{});$('#health-dialog').close();showDialog('#tasks-dialog');await refreshStatus();});return;}const b=e.target.closest('[data-health-file]');if(b){$('#health-dialog').close();action(()=>openDetail(b.dataset.healthFile));}};
+$('#health-body').onclick=e=>{if(e.target.closest('#rebuild-knowledge')){action(async()=>{await api('/knowledge/rebuild',{});$('#health-dialog').close();showDialog('#tasks-dialog');await refreshStatus();});return;}if(e.target.closest('#compact-db')){action(async()=>{await api('/maintenance/compact',{});$('#health-dialog').close();showDialog('#tasks-dialog');toast('已安排数据库压缩瘦身任务');await refreshStatus();});return;}const b=e.target.closest('[data-health-file]');if(b){$('#health-dialog').close();action(()=>openDetail(b.dataset.healthFile));}};
 $('#health-verify').onclick=()=>action(async()=>{await api('/verify',{});$('#health-dialog').close();showDialog('#tasks-dialog');await refreshStatus();});
 async function showTrash(){
  showDialog('#trash-dialog');const batches=await api('/trash');
@@ -99,6 +99,11 @@ async function openPageReader(id,page=0,bounds=null){
  const f=state.files.find(f=>f.id===id);$('#page-reader-title').textContent=f?.name||'资料阅读';
  pageReader.sha=info.sha||'';pageReader.pages=info.pages;pageReader.page=Math.max(1,Math.min(page||info.page||1,info.pages));pageReader.bounds=bounds;
  showDialog('#page-reader');renderPageReader();
+ if (pageReader.sha) window.LanReading?.attach('page-'+sequence,
+   {id,sha:pageReader.sha,name:$('#page-reader-title').textContent},$('#page-reader .reader-toolbar'),
+   ()=>pageReader.pages>1?(pageReader.page-1)/(pageReader.pages-1):0,
+   ratio=>{const target=1+Math.round(ratio*(pageReader.pages-1));if(target!==pageReader.page)goReaderPage(target);},
+   {restore:!page});
 }
 function renderPageReader(){
  const r=pageReader;$('#reader-page').value=r.page;$('#reader-page').max=r.pages;$('#reader-pages').textContent=`/ ${r.pages}`;
@@ -112,10 +117,10 @@ function renderPageReader(){
  image.src=`/api/files/${r.id}/page?page=${r.page}&v=${r.sha}`;
  action(()=>api('/reading',{id:r.id,page:r.page}));
 }
-function goReaderPage(page){if(!Number.isInteger(page)||page<1||page>pageReader.pages){$('#reader-page').value=pageReader.page;return;}pageReader.page=page;pageReader.bounds=null;renderPageReader();}
+function goReaderPage(page){if(!Number.isInteger(page)||page<1||page>pageReader.pages){$('#reader-page').value=pageReader.page;return;}pageReader.page=page;pageReader.bounds=null;renderPageReader();window.LanReading?.position('page-'+pageReader.seq,pageReader.pages>1?(page-1)/(pageReader.pages-1):0);}
 $('#reader-prev').onclick=()=>goReaderPage(pageReader.page-1);$('#reader-next').onclick=()=>goReaderPage(pageReader.page+1);
 $('#reader-page').onchange=e=>goReaderPage(Number(e.target.value));
-$('#page-reader').addEventListener('close',()=>{$('#reader-image').removeAttribute('src');pageReader.id='';++pageReader.seq;});
+$('#page-reader').addEventListener('close',()=>{window.LanReading?.leave('page-'+pageReader.seq);$('#reader-image').removeAttribute('src');pageReader.id='';++pageReader.seq;});
 
 function pickManagement(kind,field){
  if(window.webkit?.messageHandlers?.native)window.webkit.messageHandlers.native.postMessage({action:'pick',kind});
@@ -166,13 +171,65 @@ $('#save-knowledge-profile').onclick=()=>action(async()=>{
  await api('/knowledge/profile',{id:knowledgeProfile,name:$('#profile-name').value,enabled:$('#profile-enabled').checked,all_files:$('#profile-all').checked,source_ids:$$('[data-scope-source]:checked').map(e=>e.dataset.scopeSource),collection_ids:$$('[data-scope-collection]:checked').map(e=>e.dataset.scopeCollection)});
  await loadKnowledgeProfiles();toast('访问范围已更新');
 });
+let knowledgeLastParams=null, knowledgeNextCursor=null;
+const retrievalLabels={hybrid:'混合',semantic:'语义',exact:'精确',word:'词面'};
+function renderKnowledgeCards(results){
+ return results.map(r=>`<article class="evidence-result"><button class="text-button" data-evidence-file="${esc(r.id)}" data-evidence-passage="${esc(r.passage_id||'')}">${esc(r.title)}${r.page?' · 第 '+r.page+' 页':''}</button><small class="result-location">${r.retrieval&&retrievalLabels[r.retrieval]?'['+retrievalLabels[r.retrieval]+'] ':''}${esc((r.collections||[]).map(c=>c.path_label).join(' · ')||'未归类')}${r.origin_path?' · '+esc(r.origin_path):''}</small>${r.preferred_file?`<p class="note">已指定优先条目：${esc(r.preferred_file.title)} · ${esc(r.preferred_file.reason)}</p>`:''}<p>${esc(r.snippet||'文件名、标签或跨段匹配；打开资料查看上下文。')}</p></article>`).join('');
+}
+async function runKnowledgeSearch(append=false){
+ const params=append&&knowledgeLastParams?new URLSearchParams(knowledgeLastParams):new URLSearchParams({profile:knowledgeProfile,q:$('#knowledge-query').value,include_children:String($('#knowledge-children').checked),include_paths:String($('#knowledge-paths').checked)});
+ if(!append){
+  if($('#knowledge-collection').value)params.set('collection_ids',JSON.stringify([$('#knowledge-collection').value]));
+  const tags=$('#knowledge-tags').value.split(/[,，]/).map(x=>x.trim()).filter(Boolean);
+  if(tags.length)params.set('tags',JSON.stringify(tags));
+  const mode=$('#knowledge-mode')?.value||'auto';
+  if(mode&&mode!=='auto')params.set('mode',mode);
+  knowledgeLastParams=params.toString();
+ }else if(knowledgeNextCursor){
+  params.set('cursor',knowledgeNextCursor);
+ }
+ const data=await api('/knowledge/search?'+params);
+ knowledgeNextCursor=data.next_cursor||null;
+ const banner=data.fallback_reason?`<p class="note">语义检索暂未启用或已回退词面：${esc(data.fallback_reason)}</p>`:'';
+ const more=knowledgeNextCursor?'<button type="button" id="knowledge-more" class="secondary">加载更多结果</button>':'';
+ if(append){
+  $('#knowledge-more')?.remove();
+  $('#knowledge-results').insertAdjacentHTML('beforeend',renderKnowledgeCards(data.results)+more);
+ }else{
+  $('#knowledge-results').innerHTML=data.results.length?banner+renderKnowledgeCards(data.results)+more:banner+'<p class="muted">在当前范围内没有找到。</p>';
+ }
+}
+async function loadSemanticStatus(){
+ const panel=$('#semantic-status');if(!panel)return;
+ panel.textContent='正在检查本机向量服务…';
+ const s=await api('/knowledge/semantic/status');
+ $('#semantic-enabled').checked=!!s.enabled;
+ $('#semantic-endpoint').value=s.endpoint||'http://127.0.0.1:1234';
+ const models=s.available_models&&s.available_models.length?s.available_models:[{key:s.model_key,name:s.model_key}];
+ $('#semantic-model').innerHTML=models.map(m=>`<option value="${esc(m.key)}">${esc(m.name)}</option>`).join('');
+ if(!models.some(m=>m.key===s.model_key))$('#semantic-model').insertAdjacentHTML('afterbegin',`<option value="${esc(s.model_key)}">${esc(s.model_key)}</option>`);
+ $('#semantic-model').value=s.model_key;
+ $('#semantic-dim').value=String(s.dim||512);
+ const pct=Math.round((s.coverage||0)*100);
+ const jobInfo=s.active_job?` · 后台构建中（${s.active_job.done}/${s.active_job.total||'…'}）`:'';
+ panel.textContent=`服务：${s.service_online?'LM Studio 在线':'离线（检索自动回退词面）'} · 已覆盖 ${s.embedded_passages}/${s.total_eligible_passages} 段（${pct}%）· 向量占用 ${size(s.vector_bytes||0)}${jobInfo}`;
+}
+if($('#knowledge-semantic'))$('#knowledge-semantic').addEventListener('toggle',e=>{if(e.target.open)action(loadSemanticStatus);});
+if($('#save-semantic-config'))$('#save-semantic-config').onclick=()=>action(async()=>{
+ await api('/knowledge/semantic/config',{enabled:$('#semantic-enabled').checked,endpoint:$('#semantic-endpoint').value.trim(),model_key:$('#semantic-model').value,dim:Number($('#semantic-dim').value)});
+ toast('语义检索配置已保存');await loadSemanticStatus();
+});
+if($('#build-semantic-index'))$('#build-semantic-index').onclick=()=>action(async()=>{
+ await api('/knowledge/semantic/build',{incremental:true});toast('已加入低优后台队列构建语义向量');$('#knowledge-dialog').close();showDialog('#tasks-dialog');await refreshStatus();
+});
+if($('#rebuild-semantic-index'))$('#rebuild-semantic-index').onclick=()=>action(async()=>{
+ await api('/knowledge/semantic/build',{incremental:false,rebuild:true});toast('已加入低优后台队列全量重建向量');$('#knowledge-dialog').close();showDialog('#tasks-dialog');await refreshStatus();
+});
 $('#knowledge-search-form').onsubmit=e=>{e.preventDefault();action(async()=>{
  $('#knowledge-results').textContent='正在检索…';
- try{const params=new URLSearchParams({profile:knowledgeProfile,q:$('#knowledge-query').value,include_children:String($('#knowledge-children').checked),include_paths:String($('#knowledge-paths').checked)});if($('#knowledge-collection').value)params.set('collection_ids',JSON.stringify([$('#knowledge-collection').value]));const tags=$('#knowledge-tags').value.split(/[,，]/).map(x=>x.trim()).filter(Boolean);if(tags.length)params.set('tags',JSON.stringify(tags));const data=await api('/knowledge/search?'+params);
- $('#knowledge-results').innerHTML=data.results.length?data.results.map(r=>`<article class="evidence-result"><button class="text-button" data-evidence-file="${esc(r.id)}" data-evidence-passage="${esc(r.passage_id||'')}">${esc(r.title)}${r.page?' · 第 '+r.page+' 页':''}</button><small class="result-location">${esc((r.collections||[]).map(c=>c.path_label).join(' · ')||'未归类')}${r.origin_path?' · '+esc(r.origin_path):''}</small>${r.preferred_file?`<p class="note">已指定优先条目：${esc(r.preferred_file.title)} · ${esc(r.preferred_file.reason)}</p>`:''}<p>${esc(r.snippet||'文件名、标签或跨段匹配；打开资料查看上下文。')}</p></article>`).join(''):'<p class="muted">在当前范围内没有找到。</p>';
- }catch(error){$('#knowledge-results').textContent=error.message;throw error;}
+ try{await runKnowledgeSearch(false);}catch(error){$('#knowledge-results').textContent=error.message;throw error;}
  });};
-$('#knowledge-results').onclick=e=>{const b=e.target.closest('[data-evidence-file]');if(b)action(async()=>{if(b.dataset.evidencePassage)await openEvidence(b.dataset.evidenceFile,b.dataset.evidencePassage);else{$('#knowledge-dialog').close();await openDetail(b.dataset.evidenceFile);}});};
+$('#knowledge-results').onclick=e=>{if(e.target.closest('#knowledge-more')){action(()=>runKnowledgeSearch(true));return;}const b=e.target.closest('[data-evidence-file]');if(b)action(async()=>{if(b.dataset.evidencePassage)await openEvidence(b.dataset.evidenceFile,b.dataset.evidencePassage);else{$('#knowledge-dialog').close();await openDetail(b.dataset.evidenceFile);}});};
 async function openEvidence(id,passage,expectedSha=null,expectedExtract=null){
  evidence=await api('/citation?id='+encodeURIComponent(id)+'&passage='+encodeURIComponent(passage));
  if((expectedSha&&evidence.sha256!==expectedSha)||(expectedExtract&&evidence.extraction_sha256!==expectedExtract))throw Error('引用版本与固定段落不一致');
@@ -224,14 +281,19 @@ $('#copy-knowledge-config').onclick=()=>action(async()=>{
 });
 
 $('#pick-repository').onclick=()=>pickManagement('repository','#repository-path');
+const repositoryOptions=()=>{const include=$('#repository-external').checked;const allowOffline=include&&$('#repository-allow-offline')?.checked;return {path:$('#repository-path').value,include_external:include,...(allowOffline?{allow_offline_external:true}:{})};};
+const syncRepositoryOfflineToggle=()=>{const box=$('#repository-allow-offline');if(!box)return;const include=$('#repository-external').checked;box.disabled=!include;if(!include)box.checked=false;};
 const resetRepositoryPlan=()=>{$('#repository-start').disabled=true;$('#repository-summary').textContent='';};
-$('#repository-path').oninput=resetRepositoryPlan;$('#repository-external').onchange=resetRepositoryPlan;
+$('#repository-path').oninput=resetRepositoryPlan;$('#repository-external').onchange=()=>{syncRepositoryOfflineToggle();resetRepositoryPlan();};
+if($('#repository-allow-offline'))$('#repository-allow-offline').onchange=resetRepositoryPlan;
+syncRepositoryOfflineToggle();
 window.addEventListener('native-selection',e=>{if(e.detail.kind==='repository'){$('#repository-path').value=e.detail.paths[0]||'';resetRepositoryPlan();}});
 $('#repository-plan').onclick=()=>action(async()=>{
- const r=await api('/repository/plan',{path:$('#repository-path').value,include_external:$('#repository-external').checked});
- $('#repository-summary').textContent=`${r.objects} 个对象 · ${size(r.total_bytes)}。预计新增 ${size(r.new_bytes_estimate)} + 数据库快照，复用 ${size(r.reuse_bytes_estimate)}；可用 ${size(r.free_bytes)}。${r.same_volume?'当前目标与资料库在同一卷，不能防范此磁盘损坏。':'目标位于另一卷，请确认是独立备份介质。'} ${r.notice}`;
- $('#repository-start').disabled=r.free_bytes<r.new_bytes_estimate+r.database_bytes+32*1024*1024;
+ const r=await api('/repository/plan',repositoryOptions());
+ const offlineText=r.offline_external_objects?` 离线外部原件 ${r.offline_external_objects} 个。`:'';
+ $('#repository-summary').textContent=`${r.objects} 个对象 · ${size(r.total_bytes)}。预计新增 ${size(r.new_bytes_estimate)} + 数据库快照，复用 ${size(r.reuse_bytes_estimate)}；可用 ${size(r.free_bytes)}。${r.same_volume?'当前目标与资料库在同一卷，不能防范此磁盘损坏。':'目标位于另一卷，请确认是独立备份介质。'}${offlineText} ${r.notice}`;
+ $('#repository-start').disabled=r.free_bytes<r.new_bytes_estimate+r.database_bytes+32*1024*1024||(r.include_external&&r.offline_external_objects>0&&!r.allow_offline_external);
 });
-$('#repository-start').onclick=()=>action(async()=>{await api('/repository/backup',{path:$('#repository-path').value,include_external:$('#repository-external').checked});$('#backup-dialog').close();showDialog('#tasks-dialog');await refreshStatus();toast('增量备份已加入队列');});
+$('#repository-start').onclick=()=>action(async()=>{await api('/repository/backup',repositoryOptions());$('#backup-dialog').close();showDialog('#tasks-dialog');await refreshStatus();toast('增量备份已加入队列');});
 $('#repository-list-button').onclick=()=>action(async()=>{const list=await api('/repository/list?path='+encodeURIComponent($('#repository-path').value));$('#repository-list').innerHTML=list.length?list.map(r=>`<div class="storage-item"><span>${date(r.created_at)} · ${r.objects} 个对象 · ${r.external_objects} 个外部对象未保护</span><button class="text-button" data-repository-restore="${esc(r.path)}">校验并恢复</button></div>`).join(''):'<p class="muted">暂无已完成快照</p>';});
 $('#repository-list').onclick=e=>{const b=e.target.closest('[data-repository-restore]');if(b)action(()=>restoreBackup(b.dataset.repositoryRestore));};

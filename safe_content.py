@@ -55,13 +55,15 @@ def decode_text(raw):
 def parse_html(text):
     parser=ReadableHTML();parser.feed(text);parser.close();return parser
 
-def html_preview(raw,name):
-    p=parse_html(decode_text(raw))
-    return ('<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">'
-      '<title>'+escape(name)+'</title><style>body{font:15px/1.9 -apple-system,sans-serif;color:#314438;max-width:900px;padding:32px;margin:auto;background:#fff}'
-      'table{border-collapse:collapse;max-width:100%;display:block;overflow:auto}td,th{border:1px solid #d9e3dc;padding:8px 12px}pre{white-space:pre-wrap;background:#f4f7f4;padding:16px}'
-      'blockquote{border-left:3px solid #bad2c5;margin-left:0;padding-left:20px;color:#718477}.notice{font-size:12px;color:#899d8d;border-bottom:1px solid #e4ebe6;padding-bottom:16px;margin-bottom:28px}*{overflow-wrap:anywhere}</style></head><body>'
-      '<div class="notice">本地安全阅读 · 脚本、外部资源和交互表单已移除，原文件保持完整。</div>'+''.join(p.rendered)+'</body></html>').encode()
+def html_preview(raw, name, *, theme='light', size='medium', stylesheet=''):
+    parsed = parse_html(decode_text(raw))
+    return (f'<!doctype html><html lang="zh-CN" data-paper-theme="{escape(theme)}" data-paper-size="{escape(size)}">'
+            '<head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">'
+            '<title>' + escape(name) + '</title><style>' + stylesheet +
+            'body{max-width:820px;padding:28px;margin:auto}.notice{font:12px/1.7 sans-serif;color:var(--muted);'
+            'border-bottom:1px solid var(--line);padding-bottom:14px;margin-bottom:20px}img{max-width:100%}</style>'
+            '</head><body><div class="notice">本地安全阅读 · 已整理为静态正文。</div><article id="paper-body">' +
+            ''.join(parsed.rendered) + '</article></body></html>').encode()
 
 SVG_NS='http://www.w3.org/2000/svg'
 SVG_TAGS={'svg','g','path','rect','circle','ellipse','line','polyline','polygon','text','tspan','title','desc','defs','linearGradient','radialGradient','stop','clipPath','mask','marker'}

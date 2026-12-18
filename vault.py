@@ -3,22 +3,29 @@ from __future__ import annotations
 import csv, hashlib, io, json, mimetypes, os, re, shutil, sqlite3, tempfile, threading, time, uuid, zipfile
 from contextlib import contextmanager, closing
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from xml.etree import ElementTree as ET
 from safe_content import parse_html, decode_text, sanitize_svg
 from media import build_media, MEDIA_VERSION, MEDIA_COLUMNS
 from vault_features import Features
-from knowledge_index import KnowledgeFeatures, initialize as init_knowledge, record_extraction
+from knowledge_index import KnowledgeFeatures, initialize as init_knowledge, record_extraction, load_object_chunks, make_preview_chunks_json, is_preview_chunks
 from source_watch import WatchFeatures
 from backup_store import RepositoryFeatures
 from knowledge_filters import CAPABILITIES
 from organization import OrganizationFeatures
 from collection_tree import CollectionFeatures, collection_rows, descendant_query
 
-VERSION = '1.10.0'
+import original_lock
+
+VERSION = '1.11.0'
 EXTRACT_VERSION = 2
+EPUB_VERSION = 3
+RECEIPT_INLINE_LIMIT = 1000
 from document_extract import extract, TEXT_EXT, IMAGE_EXT, VIDEO_EXT, MAX_TEXT
+
+def extraction_version(name):
+    return EPUB_VERSION if name.lower().endswith('.epub') else EXTRACT_VERSION
 
 class JobCancelled(Exception):
     """Raised inside a job whose row disappeared, i.e. the user deleted the task."""
@@ -49,10 +56,10 @@ class Vault(OrganizationFeatures, CollectionFeatures, KnowledgeFeatures, WatchFe
     def __init__(self, root, start_worker=True):
         self.root=Path(root).expanduser().resolve(); self.root.mkdir(parents=True,exist_ok=True)
         for d in ('objects','meta','exports','tmp','thumbs','backups'): (self.root/d).mkdir(exist_ok=True)
-        self.dbpath=self.root/'library.sqlite3'; self.stop=threading.Event(); self.wake=threading.Event(); self.lock=threading.RLock()
-        # The id of the job the worker is running right now; checkpoint() uses it to
-        # notice that the user deleted the task. Only one job runs at a time.
-        self._current=None; self._purge=None
+        self.dbpath=self.root/'library.sqlite3'; self.stop=threading.Event(); self.wake=threading.Event(); self.bg_wake=threading.Event(); self.lock=threading.RLock()
+        # The id of the job each worker is running right now; checkpoint() uses it to
+        # notice that the user deleted the task. Each lane runs at most one job at a time.
+        self._current=None; self._bg_current=None; self._purge=None
         # Hashing, extraction and the media helper are I/O bound; a 1 TB source spends
         # most of its wall clock waiting, so a few concurrent ingest lanes pay off.
         try: self.parallel=max(1,min(int(os.environ.get('SHIYE_PARALLEL','4')),8))
@@ -77,6 +84,7 @@ class Vault(OrganizationFeatures, CollectionFeatures, KnowledgeFeatures, WatchFe
             CREATE TABLE IF NOT EXISTS revisions(file_id TEXT,sha TEXT,changed_at TEXT);
             CREATE VIRTUAL TABLE IF NOT EXISTS search USING fts5(file_id UNINDEXED,name,tags,body,tokenize='unicode61');
             CREATE TABLE IF NOT EXISTS jobs(id TEXT PRIMARY KEY,kind TEXT,payload TEXT,state TEXT,total INTEGER DEFAULT 0,done INTEGER DEFAULT 0,error TEXT,result TEXT,created_at TEXT,updated_at TEXT);
+            CREATE TABLE IF NOT EXISTS import_receipt_tail(job_id TEXT NOT NULL REFERENCES jobs(id) ON DELETE CASCADE,file_id TEXT NOT NULL,sha TEXT NOT NULL,PRIMARY KEY(job_id,file_id));
             CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY,value TEXT);
             -- A collection is the user's own shelf: it references indexed files and
             -- never touches their originals. Many-to-many on purpose, so "AI资料"
@@ -92,6 +100,8 @@ class Vault(OrganizationFeatures, CollectionFeatures, KnowledgeFeatures, WatchFe
             CREATE INDEX IF NOT EXISTS revisions_sha ON revisions(sha);
             CREATE INDEX IF NOT EXISTS collection_files_file ON collection_files(file_id);
             ''')
+            c.executescript(original_lock.SCHEMA)
+            c.execute("INSERT OR IGNORE INTO settings(key,value) VALUES('original_library_id',?)",(uuid.uuid4().hex,))
             if "extract_version" not in {r[1] for r in c.execute("PRAGMA table_info(objects)")}:
                 c.execute("ALTER TABLE objects ADD COLUMN extract_version INTEGER DEFAULT 0")
             if "captured_ts" not in {r[1] for r in c.execute("PRAGMA table_info(media)")}:
@@ -99,18 +109,32 @@ class Vault(OrganizationFeatures, CollectionFeatures, KnowledgeFeatures, WatchFe
             # The index must follow the column: an older library gains captured_ts above,
             # so creating it inside the schema script would fail on first open.
             c.execute("CREATE INDEX IF NOT EXISTS media_ts ON media(captured_ts)")
+            job_cols={r[1] for r in c.execute("PRAGMA table_info(jobs)")}
+            if "lane" not in job_cols:
+                c.execute("ALTER TABLE jobs ADD COLUMN lane TEXT NOT NULL DEFAULT 'interactive'")
+            if "priority" not in job_cols:
+                c.execute("ALTER TABLE jobs ADD COLUMN priority INTEGER NOT NULL DEFAULT 0")
+            if "cursor" not in job_cols:
+                c.execute("ALTER TABLE jobs ADD COLUMN cursor TEXT NOT NULL DEFAULT ''")
+            c.execute("CREATE INDEX IF NOT EXISTS jobs_lane_state ON jobs(lane,state,priority DESC,created_at ASC)")
             c.execute("UPDATE jobs SET state='queued' WHERE state='running'")
-            stale=c.execute("SELECT 1 FROM files f JOIN objects o ON f.sha=o.sha LEFT JOIN media m ON m.sha=f.sha WHERE ((lower(f.name) LIKE '%.html' OR lower(f.name) LIKE '%.htm' OR lower(f.name) LIKE '%.svg') AND o.extract_version<?) OR (f.kind IN ('image','video') AND coalesce(m.version,0)<?) LIMIT 1",(EXTRACT_VERSION,MEDIA_VERSION)).fetchone()
+            stale=c.execute("""SELECT 1 FROM files f JOIN objects o ON f.sha=o.sha LEFT JOIN media m ON m.sha=f.sha
+                WHERE f.id NOT IN (SELECT file_id FROM origin_locks) AND (
+                ((lower(f.name) LIKE '%.html' OR lower(f.name) LIKE '%.htm' OR lower(f.name) LIKE '%.svg') AND o.extract_version<?)
+                OR (lower(f.name) LIKE '%.epub' AND o.extract_version<?)
+                OR (f.kind IN ('image','video') AND coalesce(m.version,0)<?)) LIMIT 1""",(EXTRACT_VERSION,EPUB_VERSION,MEDIA_VERSION)).fetchone()
             if stale and not c.execute("SELECT 1 FROM jobs WHERE kind='refresh' AND state IN ('queued','running')").fetchone():
-                c.execute("INSERT INTO jobs(id,kind,payload,state,created_at,updated_at) VALUES(?,'refresh','{}','queued',?,?)",(uuid.uuid4().hex,now(),now()))
+                c.execute("INSERT INTO jobs(id,kind,payload,state,created_at,updated_at) VALUES(?,'refresh',?,'queued',?,?)",(uuid.uuid4().hex,json.dumps({'automatic':True}),now(),now()))
         self.init_collections()
         self.init_features()
         init_knowledge(self)
         self.init_organization()
+        with self.db() as c: self.prune_jobs(c)
         self.init_watch()
-        self.worker=None
+        self.worker=None; self.bg_worker=None
         if start_worker:
             self.worker=threading.Thread(target=self._worker,daemon=True); self.worker.start()
+            self.bg_worker=threading.Thread(target=self._bg_worker,daemon=True); self.bg_worker.start()
     @contextmanager
     def db(self):
         c=sqlite3.connect(self.dbpath,timeout=30); c.row_factory=sqlite3.Row
@@ -120,16 +144,23 @@ class Vault(OrganizationFeatures, CollectionFeatures, KnowledgeFeatures, WatchFe
         except Exception: c.rollback(); raise
         finally: c.close()
     def close(self):
-        self.stop.set(); self.wake.set()
+        self.stop.set(); self.wake.set(); self.bg_wake.set()
         self.stop_watch()
         if self.worker: self.worker.join(timeout=5)
+        if self.bg_worker: self.bg_worker.join(timeout=5)
         if self._purge: self._purge.join(timeout=30)
     def paused(self):
         with self.db() as c: row=c.execute("SELECT value FROM settings WHERE key='paused'").fetchone()
         return bool(row and row[0]=='1')
     def set_pause(self, value):
         with self.db() as c: c.execute("INSERT OR REPLACE INTO settings VALUES('paused',?)",('1' if value else '0',))
-        self.wake.set()
+        self.wake.set(); self.bg_wake.set()
+    def bg_paused(self):
+        with self.db() as c: row=c.execute("SELECT value FROM settings WHERE key='bg_paused'").fetchone()
+        return bool(row and row[0]=='1')
+    def set_bg_pause(self, value):
+        with self.db() as c: c.execute("INSERT OR REPLACE INTO settings VALUES('bg_paused',?)",('1' if value else '0',))
+        self.bg_wake.set()
     def checkpoint(self):
         # One query answers both "paused?" and "does my task still exist?". A deleted
         # row means cancelled, so deleting a running task needs no extra state to
@@ -141,31 +172,67 @@ class Vault(OrganizationFeatures, CollectionFeatures, KnowledgeFeatures, WatchFe
             if self._current and row[1]!='running': raise JobCancelled('任务已取消')
             if row[0]!='1': return
             self.wake.wait(.4); self.wake.clear()
-    def queue(self, kind, payload, request_id=None):
-        with self.db() as c: result=self._queue_in_transaction(c,kind,payload,request_id)
-        self.wake.set(); return result
-    def _queue_in_transaction(self, c, kind, payload, request_id=None):
+    def bg_checkpoint(self):
+        while True:
+            with self.db() as c:
+                row=c.execute("SELECT (SELECT value FROM settings WHERE key='paused'),(SELECT value FROM settings WHERE key='bg_paused'),(SELECT state FROM jobs WHERE id=?)",(self._bg_current or '',)).fetchone()
+            if self.stop.is_set(): raise InterruptedError('任务将在下次启动后继续')
+            if self._bg_current and row[2]!='running': raise JobCancelled('任务已取消')
+            if row[0]!='1' and row[1]!='1': return
+            self.bg_wake.wait(.4); self.bg_wake.clear()
+    def prune_jobs(self, c, keep_interactive=200, keep_days=30, receipt_days=90, keep_background=20):
+        cutoff=(datetime.now(timezone.utc)-timedelta(days=keep_days)).isoformat()
+        receipt_cutoff=(datetime.now(timezone.utc)-timedelta(days=receipt_days)).isoformat()
+        has_plans=bool(c.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='classification_plans'").fetchone())
+        plan_guard=" AND id NOT IN (SELECT job_id FROM classification_plans WHERE job_id IS NOT NULL)" if has_plans else ""
+        cur1=c.execute(
+            "DELETE FROM jobs WHERE lane='interactive' AND state IN ('done','failed','partial','cancelled')"
+            " AND updated_at < ?"
+            " AND id NOT IN (SELECT id FROM jobs WHERE lane='interactive' AND state IN ('done','failed','partial','cancelled') ORDER BY created_at DESC LIMIT ?)"
+            " AND NOT (kind='import' AND updated_at >= ? AND (payload LIKE '%\"receipt\": true%' OR payload LIKE '%\"receipt\":true%' OR id IN (SELECT job_id FROM import_receipt_tail)))"
+            +plan_guard,
+            (cutoff, keep_interactive, receipt_cutoff),
+        )
+        cur2=c.execute(
+            "DELETE FROM jobs WHERE lane='background' AND state IN ('done','failed','partial','cancelled')"
+            " AND id NOT IN (SELECT id FROM jobs WHERE lane='background' AND state IN ('done','failed','partial','cancelled') ORDER BY created_at DESC LIMIT ?)",
+            (keep_background,),
+        )
+        return cur1.rowcount+cur2.rowcount
+    def queue(self, kind, payload, request_id=None, lane='interactive', priority=0):
+        with self.db() as c: result=self._queue_in_transaction(c,kind,payload,request_id,lane=lane,priority=priority)
+        (self.bg_wake if lane=='background' else self.wake).set(); return result
+    def _queue_in_transaction(self, c, kind, payload, request_id=None, lane='interactive', priority=0):
+        if lane not in ('interactive','background'):
+            raise ValueError('无效任务通道')
         if request_id is not None and (not isinstance(request_id,str) or not 1<=len(request_id)<=160):
             raise ValueError('请求标识无效')
         job=uuid.uuid5(uuid.NAMESPACE_URL,'shiyue-import:'+request_id).hex if request_id else uuid.uuid4().hex
         body=json.dumps(payload,sort_keys=True)
         prior=c.execute('SELECT kind,payload FROM jobs WHERE id=?',(job,)).fetchone()
         if prior and (prior['kind']!=kind or json.loads(prior['payload'])!=payload):raise ValueError('同一请求标识不能用于不同导入')
-        c.execute('INSERT OR IGNORE INTO jobs(id,kind,payload,state,created_at,updated_at) VALUES(?,?,?,?,?,?)',(job,kind,body,'queued',now(),now()))
+        c.execute('INSERT OR IGNORE INTO jobs(id,kind,payload,state,created_at,updated_at,lane,priority,cursor) VALUES(?,?,?,?,?,?,?,?,?)',(job,kind,body,'queued',now(),now(),lane,int(priority),''))
         return {'job_id':job}
 
     def job_receipt(self, job):
-        with self.db() as c: row=c.execute('SELECT id,kind,state,total,done,error,result FROM jobs WHERE id=?',(job,)).fetchone()
+        with self.db() as c: row=c.execute('SELECT id,kind,state,total,done,error,result,updated_at FROM jobs WHERE id=?',(job,)).fetchone()
         if not row:raise ValueError('任务不存在')
         result=dict(row);result['result']=json.loads(result['result']) if result['result'] else None
         return result
 
-    def job_update(self, job, **values):
+    def job_update(self, job, *, receipt_tail=None, **values):
         values['updated_at']=now()
-        with self.db() as c: c.execute('UPDATE jobs SET '+','.join(k+'=?' for k in values)+' WHERE id=?',list(values.values())+[job])
+        with self.db() as c:
+            updated = c.execute('UPDATE jobs SET '+','.join(k+'=?' for k in values)+' WHERE id=?',list(values.values())+[job])
+            if updated.rowcount and receipt_tail is not None:
+                # The public receipt stays bounded. Its remaining file versions must
+                # commit with the terminal state, including when a partial job is retried.
+                c.execute('DELETE FROM import_receipt_tail WHERE job_id=?', (job,))
+                c.executemany('INSERT INTO import_receipt_tail(job_id,file_id,sha) VALUES(?,?,?)',
+                              ((job, fid, sha) for fid, sha in receipt_tail))
     def retry(self, job):
         with self.db() as c: c.execute("UPDATE jobs SET state='queued',error=NULL WHERE id=? AND state IN ('failed','partial')",(job,))
-        self.wake.set()
+        self.wake.set(); self.bg_wake.set()
     def delete_job(self, job):
         """Forget a task. A running task stops at its next checkpoint.
 
@@ -177,7 +244,7 @@ class Vault(OrganizationFeatures, CollectionFeatures, KnowledgeFeatures, WatchFe
             row=c.execute('SELECT state,kind FROM jobs WHERE id=?',(job,)).fetchone()
             if not row: raise ValueError('任务不存在，可能已被删除')
             c.execute('DELETE FROM jobs WHERE id=?',(job,))
-        self.wake.set(); return {'state':row['state'],'kind':row['kind']}
+        self.wake.set(); self.bg_wake.set(); return {'state':row['state'],'kind':row['kind']}
     def add_source(self, path, mode='managed', kind='folder', name=None):
         path=Path(path).expanduser().resolve()
         if mode not in ('managed','in-place','read-only'): raise ValueError('无效存储模式')
@@ -362,31 +429,69 @@ class Vault(OrganizationFeatures, CollectionFeatures, KnowledgeFeatures, WatchFe
                 f=Path(base)/n
                 if not n.startswith('.') and not f.is_symlink() and f.is_file(): yield f
     def _index(self,c,fid):
-        f=c.execute('SELECT f.*,o.chunks_json FROM files f JOIN objects o ON f.sha=o.sha WHERE f.id=?',(fid,)).fetchone()
+        if c.execute("SELECT 1 FROM origin_locks WHERE file_id=?",(fid,)).fetchone(): return
+        f=c.execute('SELECT f.*,o.chunks_json,o.extract_version FROM files f JOIN objects o ON f.sha=o.sha WHERE f.id=?',(fid,)).fetchone()
         c.execute('DELETE FROM search WHERE file_id=?',(fid,))
-        chunks=json.loads(f['chunks_json'])
-        record_extraction(c,f['sha'],chunks)
+        chunks=load_object_chunks(c,f['sha'],f['chunks_json'])
+        record_extraction(c,f['sha'],chunks,f'builtin-{f["extract_version"]}')
+        preview=make_preview_chunks_json(chunks)
+        if preview != (f['chunks_json'] or ''):
+            c.execute('UPDATE objects SET chunks_json=? WHERE sha=?',(preview,f['sha']))
         body='\n'.join(x['text'] for x in chunks)
         c.execute('INSERT INTO search VALUES(?,?,?,?)',(fid,tokens(f['name']),tokens(' '.join(json.loads(f['tags']))),tokens(body)))
+    def _store_original(self, path, target, sha):
+        target.parent.mkdir(exist_ok=True)
+        if not target.exists():
+            fd,tmp=tempfile.mkstemp(dir=target.parent,prefix='.copy-'); os.close(fd)
+            try:
+                with path.open('rb') as src, open(tmp,'wb') as dst: shutil.copyfileobj(src,dst,1024*1024); dst.flush(); os.fsync(dst.fileno())
+                if digest(tmp)!=sha: raise ValueError('复制校验失败，原件未修改')
+                os.replace(tmp,target)
+            finally:
+                if os.path.exists(tmp): os.unlink(tmp)
+        elif digest(target)!=sha: raise ValueError('资料库中已有对象校验失败，请先恢复备份')
+
+    def keep_original(self, fid, expected_sha):
+        self.check_unlocked(fid)
+        """Keep a verified copy of this exact version without changing its file ID or source."""
+        if not isinstance(expected_sha,str) or not re.fullmatch('[0-9a-f]{64}',expected_sha):
+            raise ValueError('请先核对文件版本')
+        with self.lock, self.db() as connection:
+            connection.execute('BEGIN IMMEDIATE')
+            row = connection.execute('SELECT f.sha,f.origin_path,o.vault_path FROM files f JOIN objects o ON o.sha=f.sha WHERE f.id=?',(fid,)).fetchone()
+            if not row or row['sha']!=expected_sha:raise ValueError('资料版本已变化，请重新打开')
+            target = self.root/'objects'/expected_sha[:2]/expected_sha
+            source = Path(row['origin_path'])
+            if not target.exists() and (source.is_symlink() or not source.is_file()):
+                raise ValueError('未找到原件，请先重新定位来源')
+            self._store_original(source, target, expected_sha)
+            connection.execute('UPDATE objects SET vault_path=? WHERE sha=?',(str(target.relative_to(self.root)),expected_sha))
+        self.sidecar(expected_sha)
+        return {'id':fid,'sha':expected_sha,'managed':True}
+
     def ingest(self,path,sid,mode,tags=None,starred=None,name=None,origin=None):
-        path=Path(path); before=path.stat(); sha=digest(path)
+        path=Path(path)
+        with self.db() as c:
+            saved=c.execute('SELECT f.id,f.source_id FROM files f JOIN origin_locks l ON l.file_id=f.id WHERE f.origin_path=?',(origin or str(path.resolve()),)).fetchone()
+        if saved:
+            if saved['source_id']==sid: return saved['id']
+            raise PermissionError(original_lock.DENIED)
+        with path.open('rb') as stream:
+            if stream.read(8)==original_lock.MAGIC: raise PermissionError(original_lock.DENIED)
+        before=path.stat(); sha=digest(path)
+        with self.db() as c:
+            if c.execute('SELECT 1 FROM origin_objects WHERE sha=?',(sha,)).fetchone(): raise PermissionError(original_lock.DENIED)
         if (before.st_size,before.st_mtime_ns)!=(path.stat().st_size,path.stat().st_mtime_ns): raise ValueError('文件在读取过程中发生变化，请重试')
         target=self.root/'objects'/sha[:2]/sha
         managed=mode in ('managed','read-only')
         if managed:
-            target.parent.mkdir(exist_ok=True)
-            if not target.exists():
-                fd,tmp=tempfile.mkstemp(dir=target.parent,prefix='.copy-'); os.close(fd)
-                try:
-                    with path.open('rb') as src, open(tmp,'wb') as dst: shutil.copyfileobj(src,dst,1024*1024); dst.flush(); os.fsync(dst.fileno())
-                    if digest(tmp)!=sha: raise ValueError('复制校验失败，原件未修改')
-                    os.replace(tmp,target)
-                finally:
-                    if os.path.exists(tmp): os.unlink(tmp)
-            elif digest(target)!=sha: raise ValueError('资料库中已有对象校验失败，请先恢复备份')
+            self._store_original(path, target, sha)
         filename=name or path.name
-        with self.db() as c: obj=c.execute('SELECT * FROM objects WHERE sha=?',(sha,)).fetchone()
-        chunks,warning=extract(target if managed else path,filename,cancel=self.stop) if not obj or obj['extract_version']<EXTRACT_VERSION else (json.loads(obj['chunks_json']),obj['warning'])
+        with self.db() as c:
+            obj=c.execute('SELECT * FROM objects WHERE sha=?',(sha,)).fetchone()
+            version=extraction_version(filename)
+            cached_chunks=load_object_chunks(c,sha,obj['chunks_json']) if obj and obj['extract_version']>=version else None
+        chunks,warning=extract(target if managed else path,filename,cancel=self.stop) if cached_chunks is None else (cached_chunks,obj['warning'])
         media_data=None
         if kind_for(filename) in ('image','video'):
             with self.db() as c: previous=c.execute('SELECT * FROM media WHERE sha=?',(sha,)).fetchone()
@@ -399,7 +504,7 @@ class Vault(OrganizationFeatures, CollectionFeatures, KnowledgeFeatures, WatchFe
         stamp=now(); origin=origin or str(path.resolve())
         with self.lock,self.db() as c:
             c.execute('INSERT OR IGNORE INTO objects(sha,size,mime,vault_path,created_at,chunks_json,warning,verified_at,integrity) VALUES(?,?,?,?,?,?,?,?,?)',(sha,before.st_size,mimetypes.guess_type(filename)[0] or 'application/octet-stream',str(target.relative_to(self.root)) if managed else None,stamp,json.dumps(chunks,ensure_ascii=False),warning,stamp,'ok'))
-            c.execute('UPDATE objects SET chunks_json=?,warning=?,extract_version=? WHERE sha=?',(json.dumps(chunks,ensure_ascii=False),warning,EXTRACT_VERSION,sha))
+            c.execute('UPDATE objects SET chunks_json=?,warning=?,extract_version=max(extract_version,?) WHERE sha=?',(json.dumps(chunks,ensure_ascii=False),warning,version,sha))
             if media_data is not None: self._save_media(c,sha,media_data)
             if managed: c.execute("UPDATE objects SET vault_path=?,integrity='ok',verified_at=? WHERE sha=?",(str(target.relative_to(self.root)),stamp,sha))
             old=c.execute('SELECT * FROM files WHERE source_id=? AND origin_path=?',(sid,origin)).fetchone()
@@ -423,6 +528,8 @@ class Vault(OrganizationFeatures, CollectionFeatures, KnowledgeFeatures, WatchFe
         if not f.get('thumb_path') or not (self.root/f['thumb_path']).is_file():raise ValueError(f.get('media_error') or '预览尚未生成，请更新预览与索引')
         return self.root/f['thumb_path']
     def sidecar(self,sha):
+        with self.db() as c:
+            if c.execute("SELECT 1 FROM origin_objects WHERE sha=?",(sha,)).fetchone(): return
         with self.db() as c:
             o=dict(c.execute('SELECT * FROM objects WHERE sha=?',(sha,)).fetchone())
             media=c.execute('SELECT * FROM media WHERE sha=?',(sha,)).fetchone()
@@ -467,12 +574,22 @@ class Vault(OrganizationFeatures, CollectionFeatures, KnowledgeFeatures, WatchFe
             if p.is_file(): return p,'origin'
         p=self._resolve(f)
         return (p,'copy') if p else (None,None)
+    def check_unlocked(self,fid):
+        with self.db() as c:
+            if c.execute('SELECT 1 FROM origin_locks WHERE file_id=?',(fid,)).fetchone():
+                raise PermissionError(original_lock.DENIED)
     def file_row(self,fid):
+        self.check_unlocked(fid)
         with self.db() as c: r=c.execute('SELECT f.*,o.size,o.mime,o.vault_path,o.warning,o.chunks_json,o.integrity,o.verified_at,m.width,m.height,m.duration,m.captured_at,m.captured_source,m.camera,m.make,m.gps_lat,m.gps_lon,m.codec,m.thumb_path,m.media_error,m.version,s.name AS source_name,s.mode,s.kind AS source_kind FROM files f JOIN objects o ON f.sha=o.sha JOIN sources s ON f.source_id=s.id LEFT JOIN media m ON m.sha=f.sha WHERE f.id=?',(fid,)).fetchone()
         if not r: raise ValueError('文件记录不存在')
         return self._media_fields(dict(r))
     def detail(self,fid):
-        f=self.file_row(fid); f['tags']=json.loads(f['tags']); f['chunks']=json.loads(f.pop('chunks_json')); f['available']=self._resolve(f) is not None
+        with self.db() as c:
+            locked=c.execute('SELECT f.id,f.name,f.origin_path,f.kind,o.size,s.name AS source_name,s.mode FROM files f JOIN objects o ON o.sha=f.sha JOIN sources s ON s.id=f.source_id JOIN origin_locks l ON l.file_id=f.id WHERE f.id=?',(fid,)).fetchone()
+        if locked: return {**dict(locked),'private_locked':True,'chunks':[],'collections':self.file_collections(fid)}
+        f=self.file_row(fid); f['tags']=json.loads(f['tags'])
+        with self.db() as c: f['chunks']=load_object_chunks(c,f['sha'],f.pop('chunks_json'))
+        f['available']=self._resolve(f) is not None
         # A managed copy keeps the file openable after the original is deleted, so
         # "available" alone would hide the fact that this is the last copy left.
         f['origin_missing']=f['mode']!='read-only' and not Path(f['origin_path']).is_file()
@@ -523,15 +640,23 @@ class Vault(OrganizationFeatures, CollectionFeatures, KnowledgeFeatures, WatchFe
         base=' FROM files f JOIN objects o ON f.sha=o.sha JOIN sources s ON f.source_id=s.id LEFT JOIN media m ON m.sha=f.sha'+join+(' WHERE '+' AND '.join(where) if where else '')
         with self.db() as c:
             count=c.execute('SELECT count(*)'+base,args).fetchone()[0]
-            rows=[dict(r) for r in c.execute('SELECT f.*,o.size,o.warning,o.integrity,o.vault_path,o.chunks_json,m.width,m.height,m.duration,m.captured_at,m.captured_source,m.camera,m.make,m.gps_lat,m.gps_lon,m.codec,m.thumb_path,m.media_error,m.version,s.name AS source_name,s.mode'+base+' ORDER BY '+order+' LIMIT ? OFFSET ?',args+[min(max(limit,1),100),max(offset,0)])]
-        for r in rows:
-            self._media_fields(r)
-            chunks=json.loads(r.pop('chunks_json')); r['tags']=json.loads(r['tags']); r['available']=self._resolve(r) is not None
-            match=next((ch for ch in chunks if q.strip().lower() in ch['text'].lower()),chunks[0] if chunks else None)
-            r['excerpt']=''; r['anchor']=None
-            if match:
-                text=match['text']; pos=max(0,text.lower().find(q.strip().lower())-55) if q else 0
-                r['excerpt']=text[pos:pos+170]; r['anchor']={'label':match['label'],'page':match['page'],'offset':match['offset']}
+            rows=[dict(r) for r in c.execute('SELECT f.*,EXISTS(SELECT 1 FROM origin_locks l WHERE l.file_id=f.id) AS private_locked,o.size,o.warning,o.integrity,o.vault_path,o.chunks_json,m.width,m.height,m.duration,m.captured_at,m.captured_source,m.camera,m.make,m.gps_lat,m.gps_lon,m.codec,m.thumb_path,m.media_error,m.version,s.name AS source_name,s.mode'+base+' ORDER BY '+order+' LIMIT ? OFFSET ?',args+[min(max(limit,1),100),max(offset,0)])]
+            for r in rows:
+                if r['private_locked']:
+                    r.update(available=False,has_thumbnail=False,excerpt='',anchor=None,tags=json.loads(r['tags']))
+                    for field in ('chunks_json','warning','thumb_path','media_error','gps_lat','gps_lon','camera','make','codec','captured_at','captured_source','vault_path'): r.pop(field,None)
+                    continue
+                self._media_fields(r)
+                raw_chunks=r.pop('chunks_json')
+                chunks=json.loads(raw_chunks or '[]')
+                if q.strip() and is_preview_chunks(chunks) and q.strip().lower() not in (chunks[0].get('text') or '').lower():
+                    chunks=load_object_chunks(c,r['sha'],raw_chunks)
+                r['tags']=json.loads(r['tags']); r['available']=self._resolve(r) is not None
+                match=next((ch for ch in chunks if q.strip().lower() in ch['text'].lower()),chunks[0] if chunks else None)
+                r['excerpt']=''; r['anchor']=None
+                if match:
+                    text=match['text']; pos=max(0,text.lower().find(q.strip().lower())-55) if q else 0
+                    r['excerpt']=text[pos:pos+170]; r['anchor']={'label':match['label'],'page':match['page'],'offset':match['offset']}
         return {'files':rows,'total':count,'elapsed_ms':round((time.perf_counter()-begin)*1000,1)}
     def status(self):
         with self.db() as c:
@@ -539,9 +664,10 @@ class Vault(OrganizationFeatures, CollectionFeatures, KnowledgeFeatures, WatchFe
             stats=dict(c.execute('SELECT count(*) AS objects,coalesce(sum(size),0) AS bytes,coalesce(sum(CASE WHEN vault_path IS NOT NULL THEN size ELSE 0 END),0) AS managed_bytes FROM objects').fetchone())
             stats['files']=sum(counts.values()); stats['counts']=counts; stats['starred']=c.execute('SELECT count(*) FROM files WHERE starred=1').fetchone()[0]
             sources=[dict(r) for r in c.execute('SELECT s.*,count(f.id) AS count FROM sources s LEFT JOIN files f ON s.id=f.source_id GROUP BY s.id ORDER BY s.created_at')]
-            jobs=[dict(r) for r in c.execute('SELECT id,kind,state,total,done,error,result,created_at,updated_at FROM jobs ORDER BY created_at DESC LIMIT 30')]
+            jobs=[dict(r) for r in c.execute('SELECT id,kind,state,total,done,error,result,created_at,updated_at,lane FROM jobs ORDER BY created_at DESC LIMIT 30')]
             cameras=[r[0] for r in c.execute("SELECT DISTINCT m.camera FROM media m JOIN files f ON f.sha=m.sha WHERE m.camera IS NOT NULL AND m.camera!='' ORDER BY m.camera")]
             months=[r[0] for r in c.execute("SELECT DISTINCT substr(m.captured_at,1,7) FROM media m JOIN files f ON f.sha=m.sha WHERE m.captured_at IS NOT NULL ORDER BY 1 DESC")]
+            stats['books']=c.execute("SELECT count(*) FROM files WHERE lower(name) LIKE '%.epub' AND id NOT IN (SELECT file_id FROM origin_locks)").fetchone()[0]
             stats['warnings']=c.execute("SELECT count(*) FROM files f JOIN objects o ON f.sha=o.sha WHERE o.warning!=''").fetchone()[0]
             collections=collection_rows(c)
         with self.db() as c: watches={r['source_id']:dict(r) for r in c.execute('SELECT * FROM source_watch')}
@@ -549,22 +675,52 @@ class Vault(OrganizationFeatures, CollectionFeatures, KnowledgeFeatures, WatchFe
             s['online']=s['kind']=='pack' or Path(s['root']).exists()
             s['watch']=watches.get(s['id'],{'enabled':False})
         for j in jobs: j['result']=json.loads(j['result']) if j['result'] else None
-        return {'version':VERSION,'capabilities':CAPABILITIES,'stats':stats,'sources':sources,'collections':collections,'collection_max_depth':9,'jobs':jobs,'paused':self.paused(),'data_path':str(self.root),'cameras':cameras,'months':months}
+        return {'version':VERSION,'capabilities':CAPABILITIES,'stats':stats,'sources':sources,'collections':collections,'collection_max_depth':9,'jobs':jobs,'paused':self.paused(),'bg_paused':self.bg_paused(),'data_path':str(self.root),'cameras':cameras,'months':months}
     def _worker(self):
         while not self.stop.is_set():
             if self.paused(): self.wake.wait(.5); self.wake.clear(); continue
+            # Run one durable job before probing unrelated volumes on startup.
+            # Still service the watcher between jobs even under sustained load.
+            with self.db() as c: job=c.execute("SELECT * FROM jobs WHERE lane='interactive' AND state='queued' ORDER BY priority DESC, created_at ASC LIMIT 1").fetchone()
+            if job:
+                self.run_job(dict(job))
+                if self.stop.is_set() or self.paused(): continue
             self.watch_tick()
-            with self.db() as c: job=c.execute("SELECT * FROM jobs WHERE state='queued' ORDER BY created_at LIMIT 1").fetchone()
             if not job:
-                self.schedule_backup(); self.wake.wait(.5); self.wake.clear(); continue
-            self.run_job(dict(job))
+                self.schedule_backup(); self.wake.wait(.5); self.wake.clear()
+    def _bg_worker(self):
+        while not self.stop.is_set():
+            if self.paused() or self.bg_paused(): self.bg_wake.wait(.5); self.bg_wake.clear(); continue
+            with self.db() as c: job=c.execute("SELECT * FROM jobs WHERE lane='background' AND state='queued' ORDER BY priority DESC, created_at ASC LIMIT 1").fetchone()
+            if job:
+                self.run_bg_job(dict(job))
+                continue
+            self.bg_wake.wait(.5); self.bg_wake.clear()
+    def run_bg_job(self, job):
+        """Run a low-priority background job without holding .originals.guard across model calls."""
+        jid=job['id']; payload=json.loads(job['payload'])
+        if job.get('cursor'):
+            self.job_update(jid,state='running',error=None)
+        else:
+            self.job_update(jid,state='running',error=None,done=0)
+        self._bg_current=jid
+        try:
+            result=getattr(self,'job_'+job['kind'])(jid,payload)
+            self.job_update(jid,state='partial' if result.get('errors') else 'done',result=json.dumps(result,ensure_ascii=False),error='\n'.join(result.get('errors',[])) or None)
+        except JobCancelled: self.job_update(jid,state='cancelled',error='任务已取消')
+        except InterruptedError as e: self.job_update(jid,state='queued',error=str(e))
+        except Exception as e:
+            self.job_update(jid,state='failed',error=str(e)[:2000])
+        finally: self._bg_current=None
+    @original_lock.serialized
     def run_job(self,job):
         jid=job['id']; payload=json.loads(job['payload']); self.job_update(jid,state='running',error=None,done=0)
         self._current=jid
         try:
             result=getattr(self,'job_'+job['kind'])(jid,payload)
             self.finish_watch(payload,'; '.join(result.get('errors',[])))
-            self.job_update(jid,state='partial' if result.get('errors') else 'done',result=json.dumps(result,ensure_ascii=False),error='\n'.join(result.get('errors',[])) or None)
+            tail = result.pop('_receipt_tail', None)
+            self.job_update(jid,receipt_tail=tail,state='partial' if result.get('errors') else 'done',result=json.dumps(result,ensure_ascii=False),error='\n'.join(result.get('errors',[])) or None)
         except JobCancelled: self.job_update(jid,state='cancelled',error='任务已取消')
         except InterruptedError as e: self.job_update(jid,state='queued',error=str(e))
         except Exception as e:
@@ -584,7 +740,7 @@ class Vault(OrganizationFeatures, CollectionFeatures, KnowledgeFeatures, WatchFe
                 if key not in seen: items.append((path,item['source_id'])); seen.add(key)
         if p.get('incremental'): self.reconcile_moves([item for item in items if item[1] not in file_sources])
         self.job_update(jid,total=len(items));errors=[];imported=0;interrupted=[]
-        guard=threading.Lock();progress=[0];files=[]
+        guard=threading.Lock();progress=[0];files=[];tail=[]
         def work(item):
             nonlocal imported
             try: self.checkpoint()
@@ -600,10 +756,10 @@ class Vault(OrganizationFeatures, CollectionFeatures, KnowledgeFeatures, WatchFe
                     validate_candidate(item[0],p['file_guards'][str(item[0])])
                 stat=item[0].stat()
                 with self.db() as c:
-                    cached=c.execute('SELECT f.id,ss.size,ss.mtime_ns FROM files f JOIN scan_state ss ON ss.file_id=f.id WHERE f.source_id=? AND f.origin_path=?',(item[1],str(item[0].resolve()))).fetchone()
-                if not (p.get('incremental') and cached and (cached['size'],cached['mtime_ns'])==(stat.st_size,stat.st_mtime_ns)):
+                    cached=c.execute('SELECT f.id,ss.size,ss.mtime_ns,ss.ctime_ns FROM files f JOIN scan_state ss ON ss.file_id=f.id WHERE f.source_id=? AND f.origin_path=?',(item[1],str(item[0].resolve()))).fetchone()
+                if not (p.get('incremental') and cached and (cached['size'],cached['mtime_ns'],cached['ctime_ns'])==(stat.st_size,stat.st_mtime_ns,stat.st_ctime_ns)):
                     fid=self.ingest(item[0],item[1],p['mode'])
-                    with self.db() as c:c.execute('INSERT OR REPLACE INTO scan_state VALUES(?,?,?)',(fid,stat.st_size,stat.st_mtime_ns))
+                    with self.db() as c:c.execute('INSERT OR REPLACE INTO scan_state(file_id,size,mtime_ns,ctime_ns) VALUES(?,?,?,?)',(fid,stat.st_size,stat.st_mtime_ns,stat.st_ctime_ns))
                 if p.get('incremental') and cached: fid=cached['id']
                 classification = self.apply_classification(p['classification_plan_id'],str(item[0]),fid) if p.get('classification_plan_id') else None
                 receipt=None
@@ -612,7 +768,9 @@ class Vault(OrganizationFeatures, CollectionFeatures, KnowledgeFeatures, WatchFe
                     if classification:receipt['classification']=classification
                 with guard:
                     imported+=1
-                    if receipt and len(files)<1000:files.append(receipt)
+                    if receipt:
+                        if len(files)<RECEIPT_INLINE_LIMIT:files.append(receipt)
+                        else:tail.append((receipt['id'],receipt['sha']))
             except Exception as e:
                 with guard: errors.append(f'{item[0].name}：{e}')
             with guard:
@@ -626,18 +784,28 @@ class Vault(OrganizationFeatures, CollectionFeatures, KnowledgeFeatures, WatchFe
         if interrupted: raise interrupted[0]
         with self.db() as c:
             for item in p['items']: c.execute('UPDATE sources SET last_scan=? WHERE id=?',(now(),item['source_id']))
-        self.manifest(); return {'imported':imported,'files':files,'errors':errors[:30],'failure_count':len(errors),'classification_batch_id':p.get('classification_plan_id')}
+        self.manifest()
+        result = {'imported':imported,'files':files,'errors':errors[:30],'failure_count':len(errors),'classification_batch_id':p.get('classification_plan_id')}
+        if p.get('receipt'):result['_receipt_tail'] = tail
+        return result
     def job_refresh(self,jid,p):
         with self.db() as c:
-            rows=[dict(r) for r in c.execute("SELECT f.id,f.sha,f.name,o.extract_version,m.version AS media_version FROM files f JOIN objects o ON o.sha=f.sha LEFT JOIN media m ON m.sha=f.sha WHERE f.kind IN ('image','video') OR lower(f.name) LIKE '%.html' OR lower(f.name) LIKE '%.htm' OR lower(f.name) LIKE '%.svg'")]
+            rows=[dict(r) for r in c.execute("SELECT f.id,f.sha,f.name,o.extract_version,m.version AS media_version FROM files f JOIN objects o ON o.sha=f.sha LEFT JOIN media m ON m.sha=f.sha WHERE f.id NOT IN(SELECT file_id FROM origin_locks) AND (f.kind IN ('image','video') OR lower(f.name) LIKE '%.html' OR lower(f.name) LIKE '%.htm' OR lower(f.name) LIKE '%.svg' OR lower(f.name) LIKE '%.epub')")]
         unique={}
         for row in rows:
-            if p.get('force') or row['extract_version']<EXTRACT_VERSION or (kind_for(row['name']) in ('image','video') and (row['media_version'] or 0)<MEDIA_VERSION):unique.setdefault(row['sha'],row)
-        self.job_update(jid,total=len(unique));updated=0;errors=[]
-        for i,row in enumerate(unique.values()):
+            if p.get('force') or row['extract_version']<extraction_version(row['name']) or (kind_for(row['name']) in ('image','video') and (row['media_version'] or 0)<MEDIA_VERSION):unique.setdefault(row['sha'],row)
+        self.job_update(jid,total=len(unique));updated=0;errors=[];deferred=0
+        pending = list(unique.values())
+        if p.get('automatic'):
+            pending.sort(key=lambda row: not row['name'].lower().endswith('.epub'))
+        for i,row in enumerate(pending):
             self.checkpoint()
             try:
                 f=self.file_row(row['id']);path=self._resolve(f)
+                if not path and p.get('automatic') and not p.get('force'):
+                    deferred+=1
+                    self.job_update(jid,done=i+1)
+                    continue
                 if not path:raise ValueError('原件离线，请连接来源后重试')
                 before=path.stat()
                 if digest(path)!=f['sha']:raise ValueError('原件已有变化，请重新扫描来源')
@@ -650,7 +818,9 @@ class Vault(OrganizationFeatures, CollectionFeatures, KnowledgeFeatures, WatchFe
                 with self.lock,self.db() as c:
                     recognized=c.execute('SELECT chunks FROM ocr WHERE sha=?',(f['sha'],)).fetchone()
                     if recognized:chunks += json.loads(recognized[0])
-                    c.execute('UPDATE objects SET chunks_json=?,warning=?,extract_version=? WHERE sha=?',(json.dumps(chunks,ensure_ascii=False),warning,EXTRACT_VERSION,f['sha']))
+                    if f['name'].lower().endswith('.epub') and not chunks and load_object_chunks(c,f['sha'],f['chunks_json']):
+                        raise ValueError(warning or '未能提取正文，已保留原索引')
+                    c.execute('UPDATE objects SET chunks_json=?,warning=?,extract_version=? WHERE sha=?',(json.dumps(chunks,ensure_ascii=False),warning,extraction_version(f['name']),f['sha']))
                     if media_data is not None:self._save_media(c,f['sha'],media_data)
                     for ref in c.execute('SELECT id,name FROM files WHERE sha=?',(f['sha'],)).fetchall():
                         c.execute('UPDATE files SET kind=? WHERE id=?',(kind_for(ref['name']),ref['id']));self._index(c,ref['id'])
@@ -658,9 +828,9 @@ class Vault(OrganizationFeatures, CollectionFeatures, KnowledgeFeatures, WatchFe
                 if media_data and media_data['media_error']:errors.append(f['name']+'：'+media_data['media_error'])
             except Exception as e:errors.append(row['name']+'：'+str(e))
             self.job_update(jid,done=i+1)
-        self.manifest();return {'updated':updated,'errors':errors[:30],'failure_count':len(errors)}
+        self.manifest();return {'updated':updated,'errors':errors[:30],'failure_count':len(errors),'deferred_offline':deferred}
     def job_verify(self,jid,p):
-        with self.db() as c: rows=[dict(r) for r in c.execute('SELECT DISTINCT o.* FROM objects o JOIN files f ON f.sha=o.sha')]
+        with self.db() as c: rows=[dict(r) for r in c.execute('SELECT DISTINCT o.* FROM objects o JOIN files f ON f.sha=o.sha WHERE o.sha NOT IN(SELECT sha FROM origin_objects)')]
         self.job_update(jid,total=len(rows)); ok=0; missing=0; damaged=[]
         for i,o in enumerate(rows):
             self.checkpoint()
@@ -685,7 +855,7 @@ class Vault(OrganizationFeatures, CollectionFeatures, KnowledgeFeatures, WatchFe
             for r in c.execute('SELECT file_id,collection_id FROM collection_files'):
                 shelves.setdefault(r[0],[]).append(tree[r[1]]['path'])
             for row in rows:
-                f=dict(row); path=self._resolve(f)
+                f=dict(row); self.check_unlocked(f['id']); path=self._resolve(f)
                 if path is None: raise ValueError(f'原件离线，不能生成完整包：{f["name"]}')
                 objects[f['sha']]=path
                 record={k:json.loads(f[k]) if k=='tags' else f[k] for k in ('id','sha','name','kind','tags','starred','added_at','source_name')}

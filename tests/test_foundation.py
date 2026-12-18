@@ -128,6 +128,58 @@ class FoundationTests(unittest.TestCase):
             with other.db() as c:self.assertFalse(c.execute('SELECT 1 FROM source_watch WHERE enabled=1').fetchone())
         finally:other.close()
 
+    def test_unchanged_sources_have_no_new_job_and_content_changes_do(self):
+        def tick():
+            with self.v.db() as db:db.execute('UPDATE source_watch SET next_check=0')
+            self.v.watch_tick(force=True)
+            with self.v.db() as db:return [dict(r) for r in db.execute("SELECT * FROM jobs WHERE state='queued' AND kind='import'")]
+        first=tick()
+        self.assertEqual(len(first),1)
+        self.v.run_job(first[0])
+        self.assertEqual(tick(),[])
+        with self.v.db() as db:
+            self.assertEqual(db.execute('SELECT unchanged_checks FROM source_watch WHERE source_id=?',(self.sid,)).fetchone()[0],1)
+        self.path.write_text('已经改变的文本')
+        # A real FSEvents callback can advance the generation while tick is hashing.
+        # In that case the first pass deliberately yields to the next generation.
+        import time
+        deadline=time.monotonic()+4
+        second=tick()
+        while not second and time.monotonic()<deadline:
+            time.sleep(.05)
+            second=tick()
+        self.assertEqual(len(second),1)
+        self.v.run_job(second[0])
+        self.assertIn('已经改变',self.v.file_row(self.fid)['chunks_json'])
+
+    def test_keep_exact_original_preserves_identity_and_rejects_changed_bytes(self):
+        sha=self.v.file_row(self.fid)['sha']
+        self.path.write_text('另一文件版本')
+        with self.assertRaisesRegex(ValueError,'校验'):
+            self.v.keep_original(self.fid,sha)
+        self.assertFalse(self.v.file_row(self.fid)['vault_path'])
+        self.run_job('import',{'items':[{'path':str(self.path),'source_id':self.sid}],'mode':'in-place','incremental':True})
+        updated=self.v.file_row(self.fid)['sha']
+        result=self.v.keep_original(self.fid,updated)
+        self.assertEqual(result['id'],self.fid)
+        self.path.unlink()
+        self.assertTrue(self.v.detail(self.fid)['available'])
+        self.assertEqual(self.v.file_row(self.fid)['sha'],updated)
+
+    def test_scope_new_and_migrated_existing_collection_preserves_user_settings(self):
+        import agent_catalog
+        first=agent_catalog.ensure_scope(self.v)
+        with self.v.db() as db:
+            db.execute("UPDATE collections SET name='自定义',sort_order=12 WHERE id=?",(first['collection'],))
+            db.execute('UPDATE knowledge_profiles SET enabled=0 WHERE id=?',(first['profile'],))
+        self.assertEqual(agent_catalog.ensure_scope(self.v),first)
+        with self.v.db() as db:
+            self.assertEqual(tuple(db.execute('SELECT name,sort_order FROM collections WHERE id=?',(first['collection'],)).fetchone()),('自定义',12))
+            self.assertEqual(db.execute('SELECT enabled FROM knowledge_profiles WHERE id=?',(first['profile'],)).fetchone()[0],0)
+        for _ in range(2):
+            reply=self.v.assign_collection(first['collection'],[self.fid])
+            self.assertEqual(reply['member_count'],1)
+
     def test_periodic_scan_updates_and_unique_rename_preserves_identity(self):
         self.run_job('import',{'items':[{'path':str(self.inputs),'source_id':self.sid}],'mode':'in-place','incremental':True})
         self.v.edit(self.fid,['保留标签'],True)
@@ -199,6 +251,42 @@ class FoundationTests(unittest.TestCase):
         repo=self.root/'backups';self.run_job('repository_backup',{'path':str(repo),'include_external':True})
         sha=digest(self.path);target=repo/'objects'/sha[:2]/sha;target.unlink();target.symlink_to(self.path)
         with self.assertRaisesRegex(ValueError,'符号链接'):self.v.repository_plan(str(repo),True)
+
+    def test_repository_offline_external_default_strict_and_explicit_skip(self):
+        online=self.inputs/'在线文件.txt'; online.write_text('在线正文内容 2026')
+        online_fid=self.v.ingest(online,self.sid,'in-place')
+        self.path.unlink()
+        repo=self.root/'repo-offline'
+        strict_plan=self.v.repository_plan(str(repo),include_external=True)
+        self.assertEqual(strict_plan['offline_external_objects'],1)
+        self.assertIn('默认会中止',strict_plan['notice'])
+        with self.assertRaisesRegex(ValueError,'原件离线'):
+            self.v.job_repository_backup('strict',{'path':str(repo),'include_external':True})
+        self.assertEqual(self.v.repository_list(str(repo)),[])
+        skip_plan=self.v.repository_plan(str(repo),include_external=True,allow_offline_external=True)
+        self.assertEqual(skip_plan['offline_external_objects'],1)
+        self.assertEqual(skip_plan['objects'],1)
+        result=self.run_job('repository_backup',{'path':str(repo),'include_external':True,'allow_offline_external':True})
+        self.assertEqual(result['skipped_offline_objects'],1)
+        self.assertEqual(result['external_objects'],1)
+        self.assertEqual(result['objects'],1)
+        meta=json.loads((Path(result['path'])/'backup.json').read_text())
+        self.assertEqual(meta['skipped_offline_objects'],1)
+        self.assertEqual(meta['skipped_offline_external'][0]['files'],[self.path.name])
+        # Restoring preserves the online original as managed and accurately keeps offline file external.
+        online.unlink()
+        restored=self.v.restore_backup(result['path'])
+        other=Vault(restored['path'],start_worker=False)
+        try:
+            f_online=other.file_row(online_fid)
+            self.assertIsNotNone(other._resolve(f_online))
+            self.assertEqual(digest(other._resolve(f_online)),f_online['sha'])
+        finally:other.close()
+        # Even with allow_offline_external=True, a modified/corrupted online original still fails closed.
+        online.write_text('已篡改的内容')
+        repo2=self.root/'repo-corrupt'
+        with self.assertRaisesRegex(ValueError,'变化'):
+            self.v.job_repository_backup('corrupt',{'path':str(repo2),'include_external':True,'allow_offline_external':True})
 
     def test_migration_is_idempotent_and_snapshot_can_reopen_old_schema(self):
         self.v.close()

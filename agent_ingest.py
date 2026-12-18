@@ -126,7 +126,8 @@ def receipt(vault, job_id):
         for file in result.get('files', []):
             current = connection.execute('SELECT sha FROM files WHERE id=?', (file['id'],)).fetchone()
             obj = connection.execute('SELECT chunks_json,warning FROM objects WHERE sha=?', (file['sha'],)).fetchone()
-            chunks = json.loads(obj['chunks_json']) if obj else []
+            from knowledge_index import load_object_chunks
+            chunks = load_object_chunks(connection, file['sha'], obj['chunks_json']) if obj else []
             text_count = sum(bool(chunk.get('text', '').strip()) for chunk in chunks)
             same = bool(current and current['sha'] == file['sha'])
             indexed = same and bool(connection.execute('SELECT 1 FROM search WHERE file_id=? LIMIT 1', (file['id'],)).fetchone())

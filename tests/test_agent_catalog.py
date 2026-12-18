@@ -49,6 +49,74 @@ class AgentCatalogTests(unittest.TestCase):
             status,headers,body = self.request(path,payload)
         return status,headers,body,opener
 
+    def import_folder(self, folder, key):
+        job = self.vault.submit_import([str(folder)], 'managed', key)['job_id']
+        with self.vault.db() as con:
+            run = dict(con.execute('SELECT * FROM jobs WHERE id=?', (job,)).fetchone())
+        self.vault.run_job(run)
+        return self.vault.job_receipt(job)
+
+    def test_import_shares_only_completed_receipt_members_including_overflow(self):
+        folder = self.root / 'drafts'
+        folder.mkdir()
+        previous = folder / 'earlier.md'
+        previous.write_text('earlier version')
+        old = self.import_folder(folder, 'previous')['result']['files'][0]['id']
+        previous.unlink()
+        for n in range(5):
+            (folder / f'draft-{n}.md').write_text(f'reviewed draft {n}')
+        with patch('vault.RECEIPT_INLINE_LIMIT', 2):
+            receipt = self.import_folder(folder, 'selected')
+        self.assertEqual(len(receipt['result']['files']), 2)
+        self.assertEqual(receipt['result']['imported'], 5)
+        self.assertNotIn('_receipt_tail', receipt['result'])
+        self.request('/api/integration/scope', {})
+        selection = {'job_id':receipt['id'], 'receipt_updated_at':receipt['updated_at']}
+        for _ in range(2):
+            code, _, raw = self.request('/api/integration/share-import', selection)
+            self.assertEqual(code, 200, raw)
+            self.assertEqual(json.loads(raw)['member_count'], 5)
+        with self.vault.db() as con:
+            self.assertIsNone(con.execute('SELECT 1 FROM collection_files WHERE file_id=?', (old,)).fetchone())
+        self.vault.delete_job(receipt['id'])
+        with self.vault.db() as con:
+            self.assertEqual(con.execute('SELECT count(*) FROM import_receipt_tail').fetchone()[0], 0)
+
+    def test_changed_file_or_incomplete_old_receipt_leaves_entire_batch_unshared(self):
+        folder = self.root / 'selected'
+        folder.mkdir()
+        first = folder / 'first.md'
+        first.write_text('first revision')
+        (folder/'second.md').write_text('original')
+        receipt = self.import_folder(folder, 'batch')
+        self.request('/api/integration/scope', {})
+        choice = {'job_id':receipt['id'], 'receipt_updated_at':receipt['updated_at']}
+        self.assertNotEqual(self.request('/api/integration/share-import',dict(choice, receipt_updated_at='older'))[0],200)
+        self.assertNotEqual(self.request('/api/integration/share-import',dict(choice, expected_sha='f'*64))[0],200)
+        first.write_text('updated revision')
+        self.import_folder(folder, 'another-batch')
+        code,_,raw = self.request('/api/integration/share-import', choice)
+        self.assertNotEqual(code, 200)
+        self.assertIn('换版', json.loads(raw)['error'])
+        with self.vault.db() as con:
+            incomplete = dict(receipt['result'], files=receipt['result']['files'][:1])
+            con.execute('UPDATE jobs SET result=? WHERE id=?', (json.dumps(incomplete),receipt['id']))
+        code,_,raw = self.request('/api/integration/share-import', choice)
+        self.assertIn('完整文件清单', json.loads(raw)['error'])
+        with self.vault.db() as con:
+            self.assertEqual(con.execute('SELECT count(*) FROM collection_files').fetchone()[0],0)
+
+    def test_compact_connection_status_tracks_pause_without_listing_library(self):
+        self.vault.set_pause(True)
+        self.vault.queue('verify',{})
+        code,_,raw = self.request('/api/integration/status')
+        self.assertEqual(code,200)
+        status=json.loads(raw)
+        self.assertEqual(set(status),{'data_path','version','paused','queued','running'})
+        self.assertEqual((status['queued'],status['running']),(1,0))
+        self.assertTrue(status['paused'])
+        self.assertEqual(status['data_path'],str(self.vault.root))
+
     def test_final_version_and_reference_routes_preserve_payload_and_token_boundary(self):
         for route,payload in [('artifact-final',{'id':'F-test','sha256':'a'*64,'confirmed':True}),
                               ('references/resolve',{'references':[{'id':'b'*32,'sha256':'a'*64}]})]:
